@@ -1,0 +1,11 @@
+[Unit]
+Description=Hourly kite-agent session snapshot (keep 24h)
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+RandomizedDelaySec=120
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

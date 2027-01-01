@@ -1,0 +1,15 @@
+[Unit]
+Description=kite-agent hourly session snapshot
+# 部署前置：把 kite-agent-backup-hourly.sh 安装到 ExecStart 指定的路径
+#（示例：install -m 755 config/systemd/kite-agent-backup-hourly.sh /usr/local/sbin/）。
+# 用法与部署说明见项目内 README.md 与 docs/alpha.md。
+After=local-fs.target
+
+[Service]
+Type=oneshot
+# 数据目录：默认 /var/lib/kite-agent，可用 KITE_DATA_DIR 覆盖。
+# 若你的部署把会话放在别处，在这里改成本机实际路径即可。
+Environment=KITE_DATA_DIR=/var/lib/kite-agent
+ExecStart=/usr/local/sbin/kite-agent-backup-hourly.sh
+Nice=10
+IOSchedulingClass=idle

@@ -1,0 +1,71 @@
+{
+  "_comment": "配置模板：复制为 config/config.json 后按需修改。JSON 不支持注释，所以每个字段的说明放在 _comment / _comment_* 键里，程序会忽略它们。安全红线：本文件只写**环境变量名**，绝不写密钥明文。",
+
+  "_comment_providers": "providers：模型服务商集合，键是自定义名字（可任意起名）。运行时用 -provider / /provider 切换。",
+  "providers": {
+    "longcat": {
+      "_comment": "单个 provider。baseURL 必须是 OpenAI 兼容端点（/v1 结尾）。",
+      "name": "longcat",
+      "_comment_baseUrl": "baseUrl：OpenAI 兼容 API 端点，程序在它后面拼 /chat/completions。请替换成你自己服务商的真实地址。",
+      "baseUrl": "https://api.longcat.com/openai/v1",
+      "_comment_apiKeyEnv": "apiKeyEnv：**只写环境变量名**，程序启动时从环境读取密钥，绝不落盘。这里举例 LONGCAT_API_KEY，请换成你自己的变量名。",
+      "apiKeyEnv": "LONGCAT_API_KEY",
+      "_comment_model": "model：该 provider 的默认模型 id（须是上方端点上真实存在的 id）。",
+      "model": "LongCat-2.6-Flash-Preview",
+      "_comment_models": "models：可选，该 provider 的全部可选模型 id 列表（供 /model 切换）。留空则退化为 [model]。多个 provider 共用同一模型 id 是允许的。",
+      "models": [
+        "LongCat-2.6-Flash-Preview"
+      ],
+      "_comment_contextWindow": "contextWindow：可选，上下文窗口 token 数，用于预算百分比显示；0 表示未知（按内置默认值估算）。",
+      "contextWindow": 1048576,
+      "_comment_reasoningEffort": "reasoningEffort：可选，推理强度 low / medium / high。留空表示不指定（对闲聊类问题模型可能不输出思考过程）。",
+      "reasoningEffort": "medium"
+    }
+  },
+
+  "_comment_active": "active：启动时使用的 provider 名，必须是 providers 里已有的键。",
+  "active": "longcat",
+
+  "_comment_model": "model：启动时使用的模型 id，须属于 active 对应的 provider。",
+  "model": "LongCat-2.6-Flash-Preview",
+
+  "_comment_workDir": "workDir：工具（read/write/edit/glob/grep/list）的工作目录，也是路径逃逸防护的边界。填你的项目目录绝对路径。",
+  "workDir": "/workspace/kite-agent",
+
+  "_comment_sessionDir": "sessionDir：会话 JSONL 落盘目录。建议用项目内相对/绝对路径，别指向系统目录。",
+  "sessionDir": "data/sessions",
+
+  "_comment_maxSteps": "maxSteps：单轮对话里模型最多被调用的回合数（含工具调用轮）。防止模型陷入死循环，默认 50。",
+  "maxSteps": 50,
+
+  "_comment_maxOutput": "maxOutput：单次工具输出返回给模型的最大字节数，超出会截断。默认 128 KiB。",
+  "maxOutput": 131072,
+
+  "_comment_compactionThreshold": "compactionThreshold：上下文 token 达到该阈值时自动摘要压缩（只压缩发送侧，不动原始记录）。",
+  "compactionThreshold": 60000,
+
+  "_comment_compactionKeepLast": "compactionKeepLast：压缩后保留的最近消息条数。",
+  "compactionKeepLast": 12,
+
+  "_comment_permission": "permission：默认权限档位，三选一 —— view（仅可查看，禁止写与执行）/ workspace（工作区内可写，执行需审批）/ full（完全权限）。判定依据是工具自己声明的风险等级，不是工具名。",
+  "permission": "workspace",
+
+  "_comment_maxSubagentDepth": "maxSubagentDepth：task 工具派生子代理的最大嵌套深度，用于防止无限递归。",
+  "maxSubagentDepth": 2,
+
+  "_comment_systemPromptFile": "systemPromptFile：可选，自定义系统提示文件路径。留空用内置提示。",
+  "systemPromptFile": "",
+
+  "_comment_plugins": "plugins：外部工具插件（MCP stdio 协议）声明，注册后无需重新编译主二进制。工具以 <name>.<tool> 形式暴露。",
+  "plugins": [
+    {
+      "_comment": "name：插件名，会成为工具名前缀。command/args：启动命令与参数。risk：该插件的风险等级（read/write/execute）；**不填时按 execute 从严处理**，因为插件是任意代码。",
+      "name": "demo",
+      "command": "python3",
+      "args": [
+        "tests/plugins/mcp-demo.py"
+      ],
+      "risk": "read"
+    }
+  ]
+}

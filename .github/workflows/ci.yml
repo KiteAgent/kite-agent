@@ -1,0 +1,47 @@
+# kite-agent CI
+#
+# 触发：推 main、对 main 的 PR、以及手动触发。
+# 做的事：go vet（静态检查）+ go test（单元测试）。
+#
+# 注意：go.mod 在 src/ 下（按 Go 惯例，src/ 即 module 根），
+# 所以所有 Go 命令都要先进入 src/ 再执行。
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: vet + test
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 设置 Go
+        uses: actions/setup-go@v5
+        with:
+          # 与 src/go.mod 里的 go 指令保持一致。
+          # 写成 1.27.x 让 setup-go 选该小版本的最新补丁版。
+          go-version: '1.27.x'
+          # go.sum 只有两个条目，缓存收益有限，关掉以免缓存键频繁失效。
+          cache: false
+
+      - name: 显示版本
+        working-directory: src
+        run: go version
+
+      - name: go vet
+        working-directory: src
+        run: go vet ./...
+
+      - name: go test
+        working-directory: src
+        run: go test ./...

@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>kite-agent 控制台</title>
+<style>
+  :root{
+    --bg:#0b0f17; --panel:#141b26; --line:#25303f; --fg:#e6edf6; --muted:#8fa0b6;
+    --accent:#3b82f6; --ok:#22c55e; --warn:#f59e0b; --err:#ef4444;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);
+    font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+    -webkit-text-size-adjust:100%}
+  header{padding:18px 16px;border-bottom:1px solid var(--line);position:sticky;top:0;background:rgba(11,15,23,.92);backdrop-filter:blur(8px);z-index:10}
+  h1{margin:0;font-size:17px;font-weight:600;letter-spacing:.2px}
+  .sub{color:var(--muted);font-size:12.5px;margin-top:4px;word-break:break-all}
+  .badge{display:inline-block;padding:1px 8px;border-radius:999px;font-size:12px;border:1px solid var(--line);color:var(--muted)}
+  .badge.ok{color:var(--ok);border-color:rgba(34,197,94,.4)}
+  .badge.err{color:var(--err);border-color:rgba(239,68,68,.4)}
+  main{padding:16px;display:grid;gap:14px;max-width:720px;margin:0 auto}
+  section{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px}
+  h2{margin:0 0 12px;font-size:14px;font-weight:600;color:var(--muted);letter-spacing:.4px;text-transform:uppercase}
+  .row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+  .kv{display:grid;grid-template-columns:auto 1fr;gap:8px 14px;font-size:13.5px}
+  .kv dt{color:var(--muted)}
+  .kv dd{margin:0;word-break:break-all;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
+  button{appearance:none;border:1px solid var(--line);background:#1d2634;color:var(--fg);
+    padding:9px 14px;border-radius:10px;font-size:13.5px;cursor:pointer;font-weight:500}
+  button:hover{background:#243144}
+  button.primary{background:var(--accent);border-color:var(--accent)}
+  button.primary:hover{filter:brightness(1.1)}
+  button.danger{color:var(--err);border-color:rgba(239,68,68,.35)}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  input,select{width:100%;background:#0f1520;border:1px solid var(--line);color:var(--fg);
+    padding:9px 11px;border-radius:10px;font-size:14px}
+  label{display:block;font-size:12.5px;color:var(--muted);margin:0 0 5px}
+  .field{margin-bottom:12px}
+  .qr{background:#fff;border-radius:12px;padding:10px;display:inline-block}
+  .qr img{display:block;width:240px;height:240px;image-rendering:pixelated}
+  .ticket{font-family:ui-monospace,monospace;font-size:12px;color:var(--muted);
+    word-break:break-all;background:#0f1520;border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+  #msg{padding:11px 13px;border-radius:10px;font-size:13.5px;display:none;white-space:pre-wrap}
+  #msg.err{display:block;background:rgba(239,68,68,.12);border:1px solid rgba(239,68,68,.4);color:#fca5a5}
+  #msg.ok{display:block;background:rgba(34,197,94,.12);border:1px solid rgba(34,197,94,.4);color:#86efac}
+  ul.devices{list-style:none;margin:0;padding:0;display:grid;gap:9px}
+  ul.devices li{border:1px solid var(--line);border-radius:10px;padding:10px 12px;display:flex;justify-content:space-between;gap:10px;align-items:center}
+  .devname{font-weight:500;font-size:13.5px}
+  .devmeta{color:var(--muted);font-size:12px;margin-top:2px;word-break:break-all}
+  .empty{color:var(--muted);font-size:13.5px;padding:6px 0}
+  .hint{color:var(--muted);font-size:12.5px;margin-top:10px}
+  a{color:var(--accent)}
+  .foot{text-align:center;color:var(--muted);font-size:12px;padding:6px 0 28px}
+  code{font-family:ui-monospace,monospace;background:#0f1520;padding:1px 6px;border-radius:5px;font-size:12.5px}
+</style>
+</head>
+<body>
+<header>
+  <h1>kite-agent 控制台</h1>
+  <div class="sub" id="inst">正在读取宿主信息…</div>
+</header>
+<main>
+  <div id="msg"></div>
+
+  <section>
+    <h2>配对</h2>
+    <div class="row" style="align-items:flex-start">
+      <div class="qr"><img id="qr" alt="配对二维码" style="display:none"></div>
+      <div style="flex:1;min-width:180px">
+        <div class="ticket" id="ticket">—</div>
+        <div class="row" style="margin-top:10px">
+          <button class="primary" id="btnRefresh">刷新二维码</button>
+          <button id="btnCopy">复制票据</button>
+        </div>
+        <div class="hint">用手机 App 扫这个码。二维码只在本机显示，不经过中转。</div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>连接</h2>
+    <dl class="kv">
+      <dt>实例号</dt><dd id="vInst">—</dd>
+      <dt>版本</dt><dd id="vVer">—</dd>
+      <dt>监听端口</dt><dd id="vPort">—</dd>
+      <dt>局域网地址</dt><dd id="vLan">—</dd>
+      <dt>公网 IPv6</dt><dd id="vIp6">—</dd>
+      <dt>配对策略</dt><dd id="vPolicy">—</dd>
+      <dt>设备数</dt><dd id="vDev">—</dd>
+    </dl>
+    <div class="row" style="margin-top:12px">
+      <button id="btnToggle">启用远程控制</button>
+      <button id="btnReload">刷新状态</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>设备</h2>
+    <ul class="devices" id="devices"><li class="empty">正在读取…</li></ul>
+  </section>
+
+  <section>
+    <h2>设置</h2>
+    <div class="field"><label for="fName">设备名</label>
+      <input id="fName" placeholder="例如：小盒子" autocomplete="off"></div>
+    <div class="field"><label for="fPolicy">配对策略</label>
+      <select id="fPolicy">
+        <option value="code">允许扫码配对（code）</option>
+        <option value="deny">拒绝新配对（deny）</option>
+      </select></div>
+    <div class="field"><label for="fLan">允许局域网直连</label>
+      <select id="fLan">
+        <option value="false">关闭</option>
+        <option value="true">开启</option>
+      </select></div>
+    <button class="primary" id="btnSave">保存配置</button>
+    <div class="hint">改动只影响本机，不会推送到手机。手机端配置变化时会提示重新配对。</div>
+  </section>
+
+  <section>
+    <h2>诊断</h2>
+    <div class="row">
+      <button id="btnStatusRaw">查看原始状态</button>
+    </div>
+    <pre id="raw" style="display:none;margin:12px 0 0;padding:10px;background:#0f1520;border:1px solid var(--line);
+      border-radius:8px;font:11.5px/1.5 ui-monospace,monospace;overflow:auto;max-height:280px;color:var(--muted)"></pre>
+  </section>
+</main>
+<div class="foot">kite-agent · <span id="footVer">—</span></div>
+
+<script>
+(function(){
+  'use strict';
+  var $=function(id){return document.getElementById(id);};
+  var msgTimer=null;
+
+  function msg(text,kind){
+    var el=$('msg');
+    if(!text){el.className='';el.style.display='none';return;}
+    el.className=kind||'err';
+    el.style.display='block';
+    el.textContent=text;
+    if(msgTimer)clearTimeout(msgTimer);
+    if(kind==='ok')msgTimer=setTimeout(function(){msg('', '');},4000);
+  }
+
+  // 统一请求：任何非 2xx 都把响应体带出来，避免"只看到 Failed to fetch"
+  function api(path,opts){
+    opts=opts||{};
+    var init={method:opts.method||'GET',headers:{}};
+    if(opts.body!==undefined){
+      init.headers['Content-Type']='application/json';
+      init.body=JSON.stringify(opts.body);
+    }
+    return fetch(path,init).then(function(r){
+      return r.text().then(function(t){
+        var data=null;
+        try{data=t?JSON.parse(t):null;}catch(e){data={_raw:t};}
+        if(!r.ok){
+          var detail=data&&data.error?(data.error.message||data.error):t;
+          throw new Error('HTTP '+r.status+' '+path+(detail?' — '+detail:''));
+        }
+        return data;
+      });
+    }).catch(function(e){
+      // 区分网络层与业务层
+      if(e && e.message && e.message.indexOf('HTTP ')===0)throw e;
+      throw new Error('请求失败 '+path+'：'+(e&&e.message?e.message:String(e))+'\n（检查服务是否在跑、端口是否被占）');
+    });
+  }
+
+  function setText(id,v){var el=$(id);if(el)el.textContent=(v===null||v===undefined||v==='')?'—':String(v);}
+
+  var lastTicket='';
+
+  function loadStatus(){
+    return api('/api/relay/status').then(function(s){
+      setText('vInst',s.instanceId);
+      setText('vVer',s.version||s.appVersion);
+      setText('vPort',s.localPort);
+      setText('vPolicy',s.pairingPolicy);
+      setText('vDev',(s.devices?s.devices.total:0)+' 台（在线 '+(s.devices?s.devices.live:0)+'）');
+      setText('vLan',(s.lanUrls&&s.lanUrls.length)?s.lanUrls.join('  '):'—');
+      setText('vIp6',(s.ipv6Urls&&s.ipv6Urls.length)?s.ipv6Urls.join('  '):'（无公网 IPv6）');
+      $('inst').innerHTML='实例 <code>'+esc(s.instanceId)+'</code> · '+
+        esc(s.version||s.appVersion||'dev')+' · '+
+        (s.enabled?'<span class="badge ok">远程控制已启用</span>':'<span class="badge">远程控制未启用</span>');
+      $('footVer').textContent='v'+(s.version||s.appVersion||'dev');
+      // 按钮文案跟随策略
+      $('btnToggle').textContent=(s.pairingPolicy==='deny')?'启用远程控制':'停用远程控制';
+      // 设置表单回填（只在用户没改过时）
+      if(!$('fName').dataset.dirty){$('fName').value=s.name||'';}
+      if(!$('fPolicy').dataset.dirty){$('fPolicy').value=(s.pairingPolicy==='deny'?'deny':'code');}
+      if(!$('fLan').dataset.dirty){$('fLan').value=(s.lanEnabled?'true':'false');}
+      return s;
+    });
+  }
+
+  function esc(s){return String(s===null||s===undefined?'':s).replace(/[&<>"']/g,function(c){
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+
+  function loadPairing(){
+    return api('/api/relay/pairing').then(function(p){
+      lastTicket=p.pairingCode||p.ticket||'';
+      setText('ticket',lastTicket||'（还没有票据）');
+      var img=$('qr');
+      if(p.svg){
+        img.src=p.svg;
+        img.style.display='block';
+      }else{
+        img.style.display='none';
+      }
+    }).catch(function(e){msg(e.message,'err');});
+  }
+
+  function loadDevices(){
+    return api('/api/relay/devices').then(function(d){
+      var ul=$('devices');
+      var list=d.devices||[];
+      if(!list.length){ul.innerHTML='<li class="empty">还没有设备配对过</li>';return;}
+      var html='';
+      for(var i=0;i<list.length;i++){
+        var v=list[i];
+        var name=v.name||v.deviceId||'(未命名)';
+        var meta=[v.platform,v.osVersion,v.appVersion].filter(Boolean).join(' · ');
+        var state=v.revoked?'<span class="badge err">已吊销</span>':(v.live?'<span class="badge ok">在线</span>':'<span class="badge">离线</span>');
+        html+='<li><div style="min-width:0"><div class="devname">'+esc(name)+' '+state+'</div>'+
+          '<div class="devmeta">'+esc(v.deviceId)+(meta?' · '+esc(meta):'')+'</div></div>'+
+          '<button class="danger" data-revoke="'+esc(v.deviceId)+'">吊销</button></li>';
+      }
+      ul.innerHTML=html;
+      var btns=ul.querySelectorAll('[data-revoke]');
+      for(var j=0;j<btns.length;j++){
+        btns[j].addEventListener('click',function(){
+          var id=this.getAttribute('data-revoke');
+          if(!confirm('吊销设备 '+id+'？该设备需重新扫码才能连上。'))return;
+          this.disabled=true;
+          api('/api/relay/devices/revoke',{method:'POST',body:{deviceId:id}})
+            .then(function(){msg('已吊销','ok');return loadDevices();})
+            .then(function(){return loadStatus();})
+            .catch(function(e){msg(e.message,'err');btns[j].disabled=false;});
+        });
+      }
+    }).catch(function(e){$('devices').innerHTML='<li class="empty">读取失败：'+esc(e.message)+'</li>';});
+  }
+
+  function loadAll(){
+    msg('','');
+    return Promise.all([loadStatus(),loadPairing(),loadDevices()]).catch(function(e){
+      msg(e.message,'err');
+    });
+  }
+
+  // ── 事件绑定 ──
+  $('btnRefresh').addEventListener('click',function(){
+    this.disabled=true;
+    api('/api/relay/regenerate',{method:'POST',body:{}})
+      .then(function(r){msg('已生成新二维码，旧码立即失效','ok');lastTicket=r.ticket||'';return loadPairing();})
+      .catch(function(e){msg(e.message,'err');})
+      .then(function(){this.disabled=false;}.bind(this));
+  });
+
+  $('btnCopy').addEventListener('click',function(){
+    if(!lastTicket){msg('还没有票据','err');return;}
+    var done=function(){msg('票据已复制','ok');};
+    if(navigator.clipboard&&navigator.clipboard.writeText){
+      navigator.clipboard.writeText(lastTicket).then(done).catch(function(){fallback();});
+    }else{fallback();}
+    function fallback(){
+      var ta=document.createElement('textarea');
+      ta.value=lastTicket;document.body.appendChild(ta);ta.select();
+      try{document.execCommand('copy');done();}catch(e){msg('复制失败，请手动选择','err');}
+      document.body.removeChild(ta);
+    }
+  });
+
+  $('btnReload').addEventListener('click',function(){loadAll();});
+
+  $('btnToggle').addEventListener('click',function(){
+    var enable=!$('btnToggle').textContent.match(/停用/);
+    this.disabled=true;
+    api('/api/relay/toggle',{method:'POST',body:{enabled:enable}})
+      .then(function(){msg(enable?'已启用远程控制':'已停用远程控制','ok');return loadStatus();})
+      .catch(function(e){msg(e.message,'err');})
+      .then(function(){this.disabled=false;}.bind(this));
+  });
+
+  $('btnSave').addEventListener('click',function(){
+    this.disabled=true;
+    var body={
+      name:$('fName').value.trim(),
+      pairingPolicy:$('fPolicy').value,
+      lanEnabled:$('fLan').value==='true'
+    };
+    api('/api/relay/config',{method:'POST',body:body})
+      .then(function(){msg('配置已保存','ok');return loadStatus();})
+      .catch(function(e){msg(e.message,'err');})
+      .then(function(){this.disabled=false;}.bind(this));
+  });
+
+  ['fName','fPolicy','fLan'].forEach(function(id){
+    $(id).addEventListener('input',function(){this.dataset.dirty='1';});
+  });
+
+  $('btnStatusRaw').addEventListener('click',function(){
+    var pre=$('raw');
+    if(pre.style.display==='block'){pre.style.display='none';return;}
+    api('/api/relay/status').then(function(s){
+      pre.textContent=JSON.stringify(s,null,2);
+      pre.style.display='block';
+    }).catch(function(e){pre.textContent=e.message;pre.style.display='block';});
+  });
+
+  // 启动 + 定时刷新状态（二维码只在手动刷新时换，避免票据乱跳）
+  loadAll();
+  setInterval(function(){
+    if(document.hidden)return;
+    loadStatus().catch(function(e){msg(e.message,'err');});
+    loadDevices().catch(function(){});
+  },5000);
+})();
+</script>
+</body>
+</html>

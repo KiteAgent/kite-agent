@@ -1,0 +1,29 @@
+{
+  "providers": {
+    "longcat": {
+      "name": "longcat",
+      "baseUrl": "https://api.longcat.com/openai/v1",
+      "apiKeyEnv": "LONGCAT_API_KEY",
+      "model": "LongCat-2.6-Flash-Preview"
+    }
+  },
+  "active": "longcat",
+  "model": "LongCat-2.6-Flash-Preview",
+  "workDir": "/workspace/kite-agent",
+  "sessionDir": "data/sessions",
+  "maxSteps": 50,
+  "maxOutput": 131072,
+  "compactionThreshold": 60000,
+  "compactionKeepLast": 12,
+  "permission": "workspace",
+  "maxSubagentDepth": 2,
+  "systemPromptFile": "",
+  "plugins": [
+    {
+      "name": "demo",
+      "command": "python3",
+      "args": ["tests/plugins/mcp-demo.py"],
+      "risk": "read"
+    }
+  ]
+}
