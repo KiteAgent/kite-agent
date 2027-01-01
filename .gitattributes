@@ -1,0 +1,13 @@
+# 让 GitHub 的 Linguist 正确识别本仓库的主要语言。
+#
+# src/internal/panel/assets/console.html 是从 dsh-mobile-plugin 打包过来的
+# 第三方 Web 控制台产物（约 4.2 MB，由 //go:embed 编进二进制）。
+# 它占仓库体积的绝大部分，不标记的话 GitHub 会把整个仓库的语言判成 HTML，
+# 而实际上这是一个 Go 项目。
+#
+# linguist-generated=true 表示「构建产物/生成文件」，统计语言时会被排除。
+src/internal/panel/assets/console.html linguist-generated=true
+
+# 锁文件与校验和也属于生成物，不计入语言统计。
+**/*.sum linguist-generated=true
+**/sha256sums.txt linguist-generated=true
