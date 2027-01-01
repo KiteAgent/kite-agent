@@ -117,7 +117,7 @@ cp config/config.example.json config/config.json
 **密钥只走环境变量，配置里只写变量名**（`apiKeyEnv`）：
 
 ```bash
-export LONGCAT_API_KEY="你的密钥"    # 名字要和你配置里 apiKeyEnv 写的一致
+export OPENAI_API_KEY="你的密钥"    # 名字要和你配置里 apiKeyEnv 写的一致
 ```
 
 > ⚠️ `config/config.json` 已被 `.gitignore` 排除，不会入库。

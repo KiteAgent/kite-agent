@@ -1,14 +1,14 @@
 {
   "providers": {
-    "longcat": {
-      "name": "longcat",
-      "baseUrl": "https://api.longcat.com/openai/v1",
-      "apiKeyEnv": "LONGCAT_API_KEY",
-      "model": "LongCat-2.6-Flash-Preview"
+    "openai": {
+      "name": "openai",
+      "baseUrl": "https://api.openai.com/v1",
+      "apiKeyEnv": "OPENAI_API_KEY",
+      "model": "gpt-4o-mini"
     }
   },
-  "active": "longcat",
-  "model": "LongCat-2.6-Flash-Preview",
+  "active": "openai",
+  "model": "gpt-4o-mini",
   "workDir": "/workspace/kite-agent",
   "sessionDir": "data/sessions",
   "maxSteps": 50,

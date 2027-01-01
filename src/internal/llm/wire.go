@@ -59,7 +59,7 @@ type wireRequest struct {
 // toWire 把内部消息转成线上形状。
 //
 // 一个细节：assistant 带工具调用时，content 必须显式传空串而不是省略。
-// 某些服务端（含 LongCat）对带 tool_calls 的 assistant 消息容忍 null/缺省，
+// 某些服务端对带 tool_calls 的 assistant 消息容忍 null/缺省，
 // 但显式空串最稳。
 func toWire(msgs []Message) []wireMessage {
 	out := make([]wireMessage, 0, len(msgs))

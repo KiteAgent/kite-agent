@@ -18,12 +18,25 @@ import (
 // 另外它记录最近一次的部分输出，供"打断后给用户看做到了哪"。
 type Control struct {
 	mu      sync.Mutex
-	steer   []string
-	queue   []string
+	steer   []SteerItem
+	queue   []SteerItem
 	cancel  context.CancelFunc
 	partial string
 	// stopped 标记是否被主动打断
 	stopped bool
+}
+
+// SteerItem 是一条待发行的投递单位：文本 + 宿主侧的 id。
+//
+// id 不是装饰：inbox（session/queue 快照）按它定位行，`session/queue/update` 的
+// edit / remove / steer 也按它找。没有 id 的行 App 认领不了，会被丢弃。
+type SteerItem struct {
+	// ID 是这条待发行的宿主侧标识（与 session/queue 快照里的 id 一致）。
+	ID string
+	// ClientMessageID 是 App 发消息时带的关联键（`mobile-…`）。
+	ClientMessageID string
+	// Text 是要交给模型的纯文本。
+	Text string
 }
 
 // NewControl 构造一个控制句柄。
@@ -41,26 +54,49 @@ func (c *Control) SetCancel(fn context.CancelFunc) {
 
 // Steer 插话：注入到当前轮，下一个模型回合就能看到。
 func (c *Control) Steer(text string) {
+	c.SteerWithID("", "", text)
+}
+
+// SteerWithID 插话，并带上待发行 id 与客户端关联键。
+func (c *Control) SteerWithID(id, clientMessageID, text string) {
 	if c == nil || text == "" {
 		return
 	}
 	c.mu.Lock()
-	c.steer = append(c.steer, text)
+	c.steer = append(c.steer, SteerItem{ID: id, ClientMessageID: clientMessageID, Text: text})
 	c.mu.Unlock()
 }
 
 // Queue 排队：当前轮结束后再执行。
 func (c *Control) Queue(text string) {
+	c.QueueWithID("", "", text)
+}
+
+// QueueWithID 排队，并带上待发行 id 与客户端关联键。
+func (c *Control) QueueWithID(id, clientMessageID, text string) {
 	if c == nil || text == "" {
 		return
 	}
 	c.mu.Lock()
-	c.queue = append(c.queue, text)
+	c.queue = append(c.queue, SteerItem{ID: id, ClientMessageID: clientMessageID, Text: text})
 	c.mu.Unlock()
 }
 
 // TakeSteer 取走全部插话内容。
 func (c *Control) TakeSteer() []string {
+	items := c.TakeSteerItems()
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(items))
+	for _, it := range items {
+		out = append(out, it.Text)
+	}
+	return out
+}
+
+// TakeSteerItems 取走全部插话（带 id）。
+func (c *Control) TakeSteerItems() []SteerItem {
 	if c == nil {
 		return nil
 	}
@@ -86,13 +122,19 @@ func (c *Control) HasSteer() bool {
 
 // TakeQueue 取走一条排队消息（没有则返回空）。
 func (c *Control) TakeQueue() string {
+	it := c.TakeQueueItem()
+	return it.Text
+}
+
+// TakeQueueItem 取走一条排队消息（带 id；没有则零值）。
+func (c *Control) TakeQueueItem() SteerItem {
 	if c == nil {
-		return ""
+		return SteerItem{}
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.queue) == 0 {
-		return ""
+		return SteerItem{}
 	}
 	next := c.queue[0]
 	c.queue = c.queue[1:]

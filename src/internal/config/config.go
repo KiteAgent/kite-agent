@@ -16,18 +16,18 @@ import (
 	"strings"
 )
 
-// DefaultBaseURL 是 LongCat 的 OpenAI 兼容端点。
-const DefaultBaseURL = "https://api.longcat.com/openai/v1"
+// DefaultBaseURL 是 OpenAI 的兼容端点。
+const DefaultBaseURL = "https://api.openai.com/v1"
 
 // DefaultModel 是默认模型。
-const DefaultModel = "LongCat-2.6-Flash-Preview"
+const DefaultModel = "gpt-4o-mini"
 
-// DefaultContextWindow 是 LongCat 的上下文窗口（1M token）。
-const DefaultContextWindow = 1048576
+// DefaultContextWindow 是 OpenAI 的上下文窗口。
+const DefaultContextWindow = 128000
 
 // Provider 是一个模型服务商。
 type Provider struct {
-	// Name 是配置里的标识（如 longcat）
+	// Name 是配置里的标识（如 openai）
 	Name string `json:"name"`
 	// BaseURL 是 OpenAI 兼容端点
 	BaseURL string `json:"baseUrl"`
@@ -38,7 +38,7 @@ type Provider struct {
 	// Models 是该 provider 的全部可选模型。
 	//
 	// 为空时退回 [Model]。多个 provider 共用同一个模型 id 是允许的
-	// （例如 longcat / longcat2 都提供 LongCat-2.6-Flash-Preview，只是密钥不同）。
+	// （例如不同 provider 可提供同一个模型，只是密钥不同）。
 	Models []string `json:"models,omitempty"`
 	// ContextWindow 是上下文窗口大小（token）。0 表示未知，预算显示会退化为"仅显示已用"。
 	ContextWindow int `json:"contextWindow"`
@@ -132,10 +132,10 @@ type fileFormat struct {
 // DefaultProviders 返回内置的 provider 集合。
 func DefaultProviders() map[string]Provider {
 	return map[string]Provider{
-		"longcat": {
-			Name:          "longcat",
+		"openai": {
+			Name:          "openai",
 			BaseURL:       DefaultBaseURL,
-			APIKeyEnv:     "LONGCAT_API_KEY",
+			APIKeyEnv:     "OPENAI_API_KEY",
 			Model:         DefaultModel,
 			ContextWindow: DefaultContextWindow,
 		},
@@ -148,7 +148,7 @@ func DefaultProviders() map[string]Provider {
 func Load(path, projectDir string) (*Config, error) {
 	cfg := &Config{
 		Providers:           DefaultProviders(),
-		Active:              "longcat",
+		Active:              "openai",
 		WorkDir:             projectDir,
 		SessionDir:          filepath.Join(projectDir, "data", "sessions"),
 		MaxSteps:            50,
@@ -229,7 +229,7 @@ func Load(path, projectDir string) (*Config, error) {
 		cfg.Providers["__env"] = Provider{
 			Name:          "__env",
 			BaseURL:       v,
-			APIKeyEnv:     "LONGCAT_API_KEY",
+			APIKeyEnv:     "OPENAI_API_KEY",
 			Model:         cfg.Model,
 			ContextWindow: DefaultContextWindow,
 		}
@@ -288,7 +288,7 @@ func (c *Config) CheckReady() error {
 // ContextWindow 返回当前 provider 的上下文窗口。
 //
 // provider 未声明时回落到 DefaultContextWindow：本项目支持的 provider 都是
-// LongCat 一类的兼容端点，用同一个窗口估算。这会让预算百分比有参考价值，
+// 兼容端点，用同一个窗口估算。这会让预算百分比有参考价值，
 // 但若要精确，请在配置里为每个 provider 写 contextWindow。
 func (c *Config) ContextWindow() int {
 	if p, ok := c.Providers[c.Active]; ok && p.ContextWindow > 0 {

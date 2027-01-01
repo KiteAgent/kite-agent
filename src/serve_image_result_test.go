@@ -61,7 +61,7 @@ func TestReadImageToolResultCarriesSourceAndHistoryImages(t *testing.T) {
 	a.bus = srv.Bus
 	ch, cancel := srv.Bus.Subscribe("s1")
 	defer cancel()
-	if _, err := a.sendTurn(context.Background(), s, agent.NewControl(), "s1", "u", nil); err != nil {
+	if _, err := a.sendTurn(context.Background(), s, agent.NewControl(), "s1", "u", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	var result map[string]any

@@ -362,7 +362,7 @@ func (c *client) call(method, path, query string, bodyObj map[string]any) (int, 
 	if err := json.Unmarshal(plain, &out); err != nil {
 		return 0, nil, err
 	}
-	// 列表类响应的外层元数据（App 会把它们合进内层结果，见 app.js:785554 的
+	// 列表类响应的外层元数据（App 会把它们合进内层结果，包括
 	// ['ok','revision','generatedAt','stale']）；probe 也照同样口径合并，避免误报
 	// 「revision 不见」。
 	if outerMeta != nil {

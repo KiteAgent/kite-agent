@@ -54,7 +54,7 @@ func TestMobileTitleRouteAndRecovery(t *testing.T) {
 	defer bad.Close()
 	good := endpoint(true)
 	defer good.Close()
-	cfg := &config.Config{Active: "mockA", BaseURL: bad.URL, Model: "default", WorkDir: store.Dir(), Providers: map[string]config.Provider{"longcat2": {BaseURL: good.URL, Model: "chosen"}}}
+	cfg := &config.Config{Active: "mockA", BaseURL: bad.URL, Model: "default", WorkDir: store.Dir(), Providers: map[string]config.Provider{"mockb": {BaseURL: good.URL, Model: "chosen"}}}
 	a := &agentAPI{cfg: cfg, store: store, reg: tool.NewRegistry(), titles: agent.NewTitleGenerator(llm.New(bad.URL, ""), cfg.Model, 24, 6)}
 	srv, err := aihub.NewServer("test", nil, aihub.WithAgent(a), aihub.WithRename(a.RenameSession), aihub.WithCommands(buildCommands(cfg, nil, agent.NewTodoStore()), nil))
 	if err != nil {
@@ -77,7 +77,7 @@ func TestMobileTitleRouteAndRecovery(t *testing.T) {
 	defer cancel()
 	send := func() {
 		t.Helper()
-		if _, err := a.sendTurn(context.Background(), s, agent.NewControl(), "s1", "fixture", nil); err != nil {
+		if _, err := a.sendTurn(context.Background(), s, agent.NewControl(), "s1", "fixture", nil, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -85,7 +85,7 @@ func TestMobileTitleRouteAndRecovery(t *testing.T) {
 	if badTitles.Load() != 1 || listTitle() != "新会话" {
 		t.Fatal("failed title should remain empty")
 	}
-	if err := s.SetProvider("longcat2"); err != nil {
+	if err := s.SetProvider("mockb"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.SetModel("chosen"); err != nil {
@@ -152,8 +152,8 @@ func TestMobileTitleFirstAndStaleCommit(t *testing.T) {
 		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"generated\"}}]}\n\ndata: [DONE]\n\n")
 	}))
 	defer model.Close()
-	a := &agentAPI{cfg: &config.Config{Active: "longcat2", BaseURL: model.URL, Model: "test-model", WorkDir: store.Dir()}, store: store, reg: tool.NewRegistry(), titles: agent.NewTitleGenerator(nil, "", 24, 6)}
-	if _, err := a.sendTurn(context.Background(), s, agent.NewControl(), "s1", "u", nil); err != nil {
+	a := &agentAPI{cfg: &config.Config{Active: "mockb", BaseURL: model.URL, Model: "test-model", WorkDir: store.Dir()}, store: store, reg: tool.NewRegistry(), titles: agent.NewTitleGenerator(nil, "", 24, 6)}
+	if _, err := a.sendTurn(context.Background(), s, agent.NewControl(), "s1", "u", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if s.Meta.Title != "generated" || s.Meta.TitleSource != "provider" {
@@ -186,7 +186,7 @@ func TestMobileTitleFirstAndStaleCommit(t *testing.T) {
 	if err := legacy.WriteMeta(); err != nil {
 		t.Fatal(err)
 	}
-	a.maybeUpdateTitle(context.Background(), legacy, a.newRunner("legacy"), "longcat2")
+	a.maybeUpdateTitle(context.Background(), legacy, a.newRunner("legacy"), "mockb")
 	if legacy.Meta.Title != "old" {
 		t.Fatal("unattributed legacy title overwritten")
 	}

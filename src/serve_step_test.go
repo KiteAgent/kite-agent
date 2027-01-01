@@ -91,7 +91,7 @@ func TestStepTwoTurnsAtPublish(t *testing.T) {
 				}
 			}
 		}
-		if _, err := a.sendTurn(context.Background(), s, agent.NewControl(), "s1", "u", nil); err != nil {
+		if _, err := a.sendTurn(context.Background(), s, agent.NewControl(), "s1", "u", nil, nil); err != nil {
 			t.Fatal(err)
 		}
 	}

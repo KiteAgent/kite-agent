@@ -39,7 +39,7 @@
 
 - [x] **`/session/stats` 改成 DSH 的 `projections` 形状**（26 键）：权限、状态栏、token 用量都靠它
 - [x] **三档权限**：`read-only` / `workspace-write` / `danger-full-access` + `GET/POST /session/permissions`
-- [x] **多 provider**：`longcat` / `longcat2` / `csdn`（21 个模型），会话级记 `(provider, model)`
+- [x] **多 provider**：支持自定义 provider 列表与会话级 `(provider, model)`；默认模板为 `openai`
 - [x] **SSE 六处对齐**：`X-Dsh-Proto: 2`、`: connected` 首帧、`id:` 字段、`turn/*` 包成 `session/event`、
   `tool/call` + `tool/result`、`assistant/chunk` 的 `data.chunk`
 - [x] **`/session/messages` 过滤 `role: tool`**（工具结果只走事件，不进历史）

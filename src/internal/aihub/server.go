@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"os"
 
 	"kite-agent/internal/command"
 	"net/http"
@@ -49,6 +50,8 @@ type Server struct {
 	Questions *questionBroker
 	// Uploads 是分片上传存储（/upload/* ↔ data/uploads/）。
 	Uploads *uploadStore
+	// Inbox 是会话级待发队列（next-step / next-turn ↔ session/queue）。
+	Inbox *Inbox
 	// SessionPermissions 是会话级档位写入（nil 时回退到 Permissions）。
 	SessionPermissions func(sessionID, value string) error
 	// SessionPermission 读某会话的档位（nil 时回退到 CurrentPermission）。
@@ -311,6 +314,7 @@ func NewServer(instanceID string, creds *CredentialStore, opts ...Option) (*Serv
 		throttle:      newThrottle(),
 		nonces:        newNonceTable(),
 		Traffic:       NewTrafficMeter(),
+		Inbox:         NewInbox(inboxMaxItems),
 	}
 	for _, o := range opts {
 		o(s)
@@ -879,6 +883,72 @@ func (s *Server) PublishRaw(sessionID string, frame []byte) {
 	s.Bus.Publish("*", frame)
 }
 
+// PublishQueue 广播某会话的 `session/queue` 快照（入队/出队/编辑/删除后都要发）。
+//
+// 这是**顶层控制帧**（不是 session/event）：App 的 deliverFrame 直接按
+// `type === 'session/queue'` 收，套外壳反而认不出。
+func (s *Server) PublishQueue(sessionID string) {
+	if s == nil || s.Bus == nil || sessionID == "" {
+		return
+	}
+	frame, err := json.Marshal(map[string]any{
+		"type": "session/queue", "sessionId": sessionID, "items": s.QueueItems(sessionID),
+	})
+	if err != nil {
+		return
+	}
+	s.Bus.Publish(sessionID, frame)
+	s.Bus.Publish("*", frame)
+}
+
+// QueueItems 返回某会话的待发快照（`Inbox` 未启用时回空数组，绝不回 nil ——
+// App 的 `Array.isArray(items)` 失败会整帧静默丢弃，排队条一次都不显示）。
+func (s *Server) QueueItems(sessionID string) []map[string]any {
+	if s == nil || s.Inbox == nil {
+		return []map[string]any{}
+	}
+	return s.Inbox.Items(sessionID)
+}
+
+// UploadBytes 按 uploadId 读回已完成上传的字节与媒体类型（**只读**访问器）。
+//
+// 用途：会话里只持久化图片**引用**（见 llm.ImageRef），历史回看时由 main 包按引用
+// 读回字节。`uploadStore` 是未导出类型，这里只暴露「按 id 读一个已完成文件」这
+// 一项能力 —— 不能列目录、不能写、不能删。
+//
+// 文件已被清理 / 编号不认识 / 读到空文件都回 ok=false，调用方据此**跳过该图**
+// （不报错、不回 500）。
+func (s *Server) UploadBytes(uploadID string) ([]byte, string, bool) {
+	if s == nil || s.Uploads == nil || uploadID == "" {
+		return nil, "", false
+	}
+	d, ok := s.Uploads.Resolve(uploadID)
+	if !ok {
+		return nil, "", false
+	}
+	raw, err := os.ReadFile(d.Path)
+	if err != nil || len(raw) == 0 {
+		return nil, "", false
+	}
+	return raw, d.MediaType, true
+}
+
+// AttachmentAvailable 报告按 attachmentId 还能不能取到字节。
+//
+// **只做元数据检查**（文件是否还在），一个字节都不读：投影层靠它决定
+// 「给引用」还是「降级成 unavailableImages」——一张图没了不能让整页消息 500。
+func (s *Server) AttachmentAvailable(attachmentID string) bool {
+	if s == nil || s.Uploads == nil || attachmentID == "" {
+		return false
+	}
+	d, err := s.Uploads.ResolveByAttachment("", attachmentID)
+	if err != nil {
+		return false
+	}
+	st, statErr := os.Stat(d.Path)
+	return statErr == nil && !st.IsDir() && st.Size() > 0
+}
+
 // ClientMessageID 是本轮发送里客户端给的关联键（可选）。
 //
 // App 的每条待发送消息都带 `clientMessageId`（实测形如 `mobile-1798731585479-2apt9tsd`），
@@ -891,12 +961,12 @@ type revisionFn func() string
 
 // contentRevision 把一组 item 折成稳定的版本号。
 //
-// 规则：取每个 item 的 `sessionId`/`id` + `updatedAt`（缺失则用 `seq`），
-// 排序后拼串做 FNV-1a 哈希。内容不变 → 哈希不变；内容或顺序变化 → 哈希变化。
+// 对完整有序清单的 JSON 做稳定哈希；支持 map 条目及其他 JSON 列表类型。
+// 内容不变 → 哈希不变；字段或数组顺序变化 → 哈希变化。
 //
 // 为什么不用时间戳：App 会把 revision 当作「要不要重新拉」的判据，
 // 时间戳每次都变会让它无限重拉（实测触发 React maximum update depth）。
-func (s *Server) contentRevision(items []map[string]any) string {
+func (s *Server) contentRevision(items any) string {
 	// 对齐 DSH shared/list-revision.js 的 stableRevision：对**整份清单**做 sha1
 	// （不是只对 id+updatedAt），任何字段变了 revision 才会变；Go 的
 	// encoding/json 对 map 键排序，序列化是确定性的。

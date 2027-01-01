@@ -33,7 +33,7 @@ type Usage struct {
 	UncachedInputTokens int64 `json:"uncachedInputTokens"`
 	// CacheReadTokens 是命中前缀缓存的输入 token
 	CacheReadTokens int64 `json:"cacheReadTokens"`
-	// CacheWriteTokens 是写入缓存的 token（LongCat 有该字段时填）
+	// CacheWriteTokens 是写入缓存的 token（兼容端点提供该字段时填）
 	CacheWriteTokens int64 `json:"cacheWriteTokens"`
 	// OutputTokens 是输出 token
 	OutputTokens int64 `json:"outputTokens"`

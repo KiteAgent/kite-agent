@@ -3,31 +3,31 @@
 
   "_comment_providers": "providers：模型服务商集合，键是自定义名字（可任意起名）。运行时用 -provider / /provider 切换。",
   "providers": {
-    "longcat": {
+    "openai": {
       "_comment": "单个 provider。baseURL 必须是 OpenAI 兼容端点（/v1 结尾）。",
-      "name": "longcat",
+      "name": "openai",
       "_comment_baseUrl": "baseUrl：OpenAI 兼容 API 端点，程序在它后面拼 /chat/completions。请替换成你自己服务商的真实地址。",
-      "baseUrl": "https://api.longcat.com/openai/v1",
-      "_comment_apiKeyEnv": "apiKeyEnv：**只写环境变量名**，程序启动时从环境读取密钥，绝不落盘。这里举例 LONGCAT_API_KEY，请换成你自己的变量名。",
-      "apiKeyEnv": "LONGCAT_API_KEY",
+      "baseUrl": "https://api.openai.com/v1",
+      "_comment_apiKeyEnv": "apiKeyEnv：**只写环境变量名**，程序启动时从环境读取密钥，绝不落盘。这里使用 OPENAI_API_KEY，请换成你自己的变量名。",
+      "apiKeyEnv": "OPENAI_API_KEY",
       "_comment_model": "model：该 provider 的默认模型 id（须是上方端点上真实存在的 id）。",
-      "model": "LongCat-2.6-Flash-Preview",
+      "model": "gpt-4o-mini",
       "_comment_models": "models：可选，该 provider 的全部可选模型 id 列表（供 /model 切换）。留空则退化为 [model]。多个 provider 共用同一模型 id 是允许的。",
       "models": [
-        "LongCat-2.6-Flash-Preview"
+        "gpt-4o-mini"
       ],
       "_comment_contextWindow": "contextWindow：可选，上下文窗口 token 数，用于预算百分比显示；0 表示未知（按内置默认值估算）。",
-      "contextWindow": 1048576,
+      "contextWindow": 128000,
       "_comment_reasoningEffort": "reasoningEffort：可选，推理强度 low / medium / high。留空表示不指定（对闲聊类问题模型可能不输出思考过程）。",
       "reasoningEffort": "medium"
     }
   },
 
   "_comment_active": "active：启动时使用的 provider 名，必须是 providers 里已有的键。",
-  "active": "longcat",
+  "active": "openai",
 
   "_comment_model": "model：启动时使用的模型 id，须属于 active 对应的 provider。",
-  "model": "LongCat-2.6-Flash-Preview",
+  "model": "gpt-4o-mini",
 
   "_comment_workDir": "workDir：工具（read/write/edit/glob/grep/list）的工作目录，也是路径逃逸防护的边界。填你的项目目录绝对路径。",
   "workDir": "/workspace/kite-agent",

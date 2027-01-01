@@ -170,6 +170,12 @@ func serveCmd(cfg *config.Config, store *session.Store, reg *tool.Registry, gate
 	if err != nil {
 		return err
 	}
+	// 待发队列（inbox）：Server 拥有它，agentAPI 与它共用同一个实例 ——
+	// send 的 mode 分流写进来，steer 被取走 / next-turn 转正时摘掉并广播。
+	api.inbox = srv.Inbox
+	api.publishQueue = srv.PublishQueue
+	// 图片引用的可用性检查（只做 stat，不读字节）。
+	api.attachmentAvailable = srv.AttachmentAvailable
 	// 审批桥：工具越权执行 → 推 approval/requested 给手机，等 /approval/respond 回结论。
 	//
 	// 实测踩过（用户反馈「跑命令没弹窗」）：gate.Approver 原来读 stdin，
@@ -288,15 +294,12 @@ func runServe(args []string) error {
 	if err != nil {
 		return err
 	}
-	cfg, err := config.Load(*cfgPath, projectDir)
+	cfg, err := loadStartupConfig(*cfgPath, projectDir)
 	if err != nil {
 		return err
 	}
 	if *permFlag != "" {
 		cfg.Permission = *permFlag
-	}
-	if err := cfg.CheckReady(); err != nil {
-		return err
 	}
 	store, err := session.NewStore(cfg.SessionDir)
 	if err != nil {
@@ -347,6 +350,16 @@ type agentAPI struct {
 	bus   *aihub.EventBus
 	// backupDir 是删除前会话备份（与小时快照子目录）的根：默认 <数据目录>/backups。
 	backupDir string
+	// attachmentAvailable 按 attachmentId 判断字节还在不在（与 aihub.Server 同一实现）。
+	//
+	// 会话文件里只存图片**引用**（llm.AttachmentRef）：投影层不读字节，只用它决定
+	// 「给 attachmentId」还是「降级成 unavailableImages」。字节由 App 自己按 id 现取
+	// （对齐 DSH history-derive.js:781-793）。
+	attachmentAvailable func(attachmentID string) bool
+	// inbox 是会话级待发队列（与 aihub.Server.Inbox 同一实例）。
+	inbox *aihub.Inbox
+	// publishQueue 广播某会话的 session/queue 快照（与 aihub.Server.PublishQueue 同）。
+	publishQueue func(sessionID string)
 
 	mu       sync.Mutex
 	controls map[string]*agent.Control
@@ -652,19 +665,29 @@ func (a *agentAPI) CreateSession(model, workDir string) (string, error) {
 
 // SendPrompt 在一轮对话里执行并返回最终文本。
 func (a *agentAPI) SendPrompt(sessionID, text string) (string, error) {
-	return a.sendPrompt(sessionID, text, nil)
+	return a.sendPrompt(sessionID, text, nil, nil)
 }
 
 // SendPromptWithImages 带图片发送。
 func (a *agentAPI) SendPromptWithImages(sessionID, text string, images []string) (string, error) {
 	if len(images) == 0 {
-		return a.sendPrompt(sessionID, text, nil)
+		return a.sendPrompt(sessionID, text, nil, nil)
 	}
-	return a.sendPrompt(sessionID, text, images)
+	return a.sendPrompt(sessionID, text, images, nil)
+}
+
+// SendPromptWithImagesAndRefs 带图发送：data URL 给模型，引用落盘。
+//
+// refs 缺失或为空时退回只带 data URL（那种消息历史上就没有引用，投影层按内联处理）。
+func (a *agentAPI) SendPromptWithImagesAndRefs(sessionID, text string, images []string, refs []llm.AttachmentRef) (string, error) {
+	if len(images) == 0 {
+		return a.sendPrompt(sessionID, text, nil, nil)
+	}
+	return a.sendPrompt(sessionID, text, images, refs)
 }
 
 // sendPrompt 是带可选图片的统一实现。
-func (a *agentAPI) sendPrompt(sessionID, text string, images []string) (string, error) {
+func (a *agentAPI) sendPrompt(sessionID, text string, images []string, refs []llm.AttachmentRef) (string, error) {
 	if sessionID == "" {
 		return "", errors.New("缺少 sessionId")
 	}
@@ -701,15 +724,19 @@ func (a *agentAPI) sendPrompt(sessionID, text string, images []string) (string, 
 	// 于是「回答-用户-回答」被劈成两半，用户气泡还被 App 当成插话（已交给 AI）。
 	out := ""
 	for first := true; ; first = false {
-		msgText, msgImages := text, images
+		msgText, msgImages, msgRefs := text, images, refs
 		if !first {
-			next := ctl.TakeQueue()
-			if next == "" {
+			next := ctl.TakeQueueItem()
+			if next.Text == "" {
 				break
 			}
-			msgText, msgImages = next, nil
+			// 排队转正：本轮结束 → 开新一轮。同时从 inbox 摘掉并广播，
+			// App 的排队条才会立刻少一条。
+			a.dequeue(sessionID, next.ID)
+			// 排队转正的那条消息没有图片（图片只能随首次发送带进来）。
+			msgText, msgImages, msgRefs = next.Text, nil, nil
 		}
-		o, terr := a.sendTurn(ctx, sess, ctl, sessionID, msgText, msgImages)
+		o, terr := a.sendTurn(ctx, sess, ctl, sessionID, msgText, msgImages, msgRefs)
 		if terr != nil {
 			return out, terr
 		}
@@ -730,16 +757,60 @@ func (a *agentAPI) sendPrompt(sessionID, text string, images []string) (string, 
 // App 的 `messageFromEvent` 直接按 `data.role / data.content / data.source / data.id`
 // 取值；`source.rpcId` 以 `mobile:` 开头时它把后缀当 clientMessageId，用来认领本地
 // 待发送气泡（认领后才不会一直停在「已交给 AI」）。
-func userMessageEvent(id, text string, turn int, clientMessageID string) map[string]any {
+func userMessageEvent(id, text string, turn int, clientMessageID string, refs []llm.AttachmentRef) map[string]any {
 	src := map[string]any{"kind": "user"}
 	if clientMessageID != "" {
 		src["rpcId"] = "mobile:" + clientMessageID
 		src["clientMessageId"] = clientMessageID
 	}
+	// content 里**必须带图片块**，否则带图消息的权威行只有文字（甚至空文字）。
+	//
+	// ★ 实时帧的图片块是**嵌套**的（实测 DSH 51887 的 user/message 帧）：
+	//
+	//	{"type":"image","attachment":{"attachmentId","mediaType","width","height","bytes","name"}}
+	//
+	// 与历史 item 的**扁平**形状不同（`/session/messages` 里是
+	// `{type:'image', attachmentId, mediaType, width, height, bytes, name}`）。
+	// 两处都要各自对齐，不能混用：App 的实时归并按 `block.attachment` 取图，
+	// 历史渲染按扁平字段取图。
+	//
+	// **不带 data**：DSH 的实时帧也没有。带内联 base64 会把整张图塞进每一条
+	// 实时帧（还带进去重/缓冲路径），且与 DSH 的形状不一致。
+	content := []any{}
+	if text != "" {
+		content = append(content, map[string]any{"type": "text", "text": text})
+	}
+	for _, ref := range refs {
+		if ref.AttachmentID == "" || ref.MediaType == "" {
+			continue
+		}
+		att := map[string]any{
+			"attachmentId": ref.AttachmentID,
+			"mediaType":    ref.MediaType,
+		}
+		if ref.Name != "" {
+			att["name"] = ref.Name
+		}
+		if ref.Bytes > 0 {
+			att["bytes"] = ref.Bytes
+		}
+		if ref.Width > 0 && ref.Height > 0 {
+			att["width"], att["height"] = ref.Width, ref.Height
+		}
+		block := map[string]any{
+			"type":       "image",
+			"attachment": att,
+		}
+		content = append(content, block)
+	}
+	if len(content) == 0 {
+		// 兜底：绝不能发空 content（App 会当成「没有正文」的可疑行）。
+		content = append(content, map[string]any{"type": "text", "text": ""})
+	}
 	return map[string]any{
 		"id":      id,
 		"role":    "user",
-		"content": []any{map[string]any{"type": "text", "text": text}},
+		"content": content,
 		"source":  src,
 		"turn":    turn,
 	}
@@ -773,7 +844,7 @@ func assistantMessageEvent(id string, turn, step int, content []any, provider, m
 // sess.Meta.Turns+1 的新 turn 号、自己的 turn/start 与新 user/message，
 // 不会把上一轮的 assistant 消息劈成两半（DSH：followup = next-turn）。
 // steer（mode=steer）不经过这里，由 agent.go 在每个模型步前 TakeSteer() 注入当前轮。
-func (a *agentAPI) sendTurn(ctx context.Context, sess *session.Session, ctl *agent.Control, sessionID, text string, images []string) (string, error) {
+func (a *agentAPI) sendTurn(ctx context.Context, sess *session.Session, ctl *agent.Control, sessionID, text string, images []string, refs []llm.AttachmentRef) (string, error) {
 	// 本轮序号：turn/start、user/message、assistant/*、turn/end 全用同一个值。
 	turn := sess.Meta.Turns + 1
 	// publishChunk 推一条 `assistant/chunk`。
@@ -846,13 +917,65 @@ func (a *agentAPI) sendTurn(ctx context.Context, sess *session.Session, ctl *age
 	// `clientMessageId`（DSH 的 history-derive 由 source.rpcId 的 `mobile:` 前缀算出）。
 	// 每轮只取一次：事件与落盘消息共用同一个值。
 	clientMessageID := a.takeClientMessageID(sessionID)
-	// 图片随用户消息进历史（下一轮模型就能看到）
+	// 图片随用户消息进历史（下一轮模型就能看到）。
+	//
+	// ★ 落盘只存**引用**（Attachments，几十字节）：会话文件里塞 base64 会让
+	//   `/session/messages` 每次都把图片字节解析进内存。Image 的 data URL 只在
+	//   本次调用里用于拼 wire 请求，不落盘（llm.Message.Images 是 json:"-"）。
+	// 用户原话留给 user/message 事件用（带图时下面会把 text 清空，避免模型看到两遍）。
+	userText := text
 	if len(images) > 0 {
 		userSeq = a.seqOf(sessionID)
-		if err := sess.Append(llm.Message{Role: llm.RoleUser, Content: text, Images: images, Seq: userSeq, ClientMessageID: clientMessageID}); err != nil {
+		if err := sess.Append(llm.Message{
+			Role: llm.RoleUser, Content: text, Images: images, Attachments: refs,
+			Seq: userSeq, ClientMessageID: clientMessageID,
+		}); err != nil {
 			return "", err
 		}
 		text = ""
+	}
+
+	// ★ 推 user/message：让 App 立刻看到自己的气泡（不等整轮结束）。
+	//
+	// 必须**先于** request/header：带图时 userSeq 在 Append 那一步已经预留，
+	// 若先发 request/header，它会现场抢走中间那个号（预留的 userSeq 更小），
+	// 于是 user/message 到达时 seq 已经**小于**流的水位，被 stream.go 的去重
+	// （`seq <= lastDelivered` 直接 continue）整条丢掉 —— App 拿不到自己的
+	// 权威行，带图消息就永远停在「正在处理」（纯文本路径不预留号，所以不卡）。
+	//
+	// 顺序：turn/start → user/message → request/header → 正文。seq 严格单调。
+	if userSeq == 0 {
+		userSeq = a.seqOf(sessionID)
+	}
+	userMsg := userMessageEvent(fmt.Sprintf("user-%d", userSeq), userText, turn, clientMessageID, refs)
+	a.publishSessionEventSeq(sessionID, "user/message", userMsg, userSeq)
+	// ★ 诊断：带图消息的 user/message 到底带了几张图、有没有引用。
+	//
+	// 「真机发图卡死」排查用：一行就能分清「服务端没发图」还是「App 没认」。
+	if len(refs) > 0 || len(images) > 0 {
+		imgKeys, hasData := "", false
+		blockKeys := ""
+		if parts, ok := userMsg["content"].([]any); ok {
+			names := make([]string, 0, len(parts))
+			for _, raw := range parts {
+				part, _ := raw.(map[string]any)
+				if part == nil {
+					continue
+				}
+				t, _ := part["type"].(string)
+				names = append(names, t)
+				if t != "image" {
+					continue
+				}
+				imgKeys = mapKeysOf(part)
+				if _, ok := part["data"]; ok {
+					hasData = true
+				}
+			}
+			blockKeys = "[" + strings.Join(names, ",") + "]"
+		}
+		fmt.Fprintf(os.Stderr, "%s user/message 已发 sid=%s textLen=%d blocks=%s imgKeys=%s hasData=%t refs=%d\n",
+			time.Now().Format("15:04:05"), sessionID, len([]rune(userText)), blockKeys, imgKeys, hasData, len(refs))
 	}
 
 	runner := a.newRunner(sessionID)
@@ -888,13 +1011,6 @@ func (a *agentAPI) sendTurn(ctx context.Context, sess *session.Session, ctl *age
 			},
 		},
 	})
-
-	// 推 user/message：让 App 立刻看到自己的气泡（不等整轮结束）
-	if userSeq == 0 {
-		userSeq = a.seqOf(sessionID)
-	}
-	userMsg := userMessageEvent(fmt.Sprintf("user-%d", userSeq), text, turn, clientMessageID)
-	a.publishSessionEventSeq(sessionID, "user/message", userMsg, userSeq)
 
 	// 按**模型步**累积（stepAcc），而不是整轮攒一份。
 	//
@@ -973,6 +1089,12 @@ func (a *agentAPI) sendTurn(ctx context.Context, sess *session.Session, ctl *age
 			})
 		case "tool_denied":
 			pages.ToolResult(e.ToolCall.ID, true)
+		case "steered":
+			// 插话被本轮取走了：从 inbox 的 next-step 摘掉并广播最新快照。
+			//
+			// 实测踩过（Boss 反馈「插话位置不对」）：这里原来没有分支，agent.go 发的
+			// `steered` 被静默丢弃，inbox 里的行永远不出队，App 只能把它当普通用户气泡。
+			a.dequeue(sessionID, e.SteerID)
 		case "tool_end":
 			// ★ 不往 assistant content 里塞 `tool-result` 块：DSH 的 blocks 只有
 			//   text / image / tool-call（lib/mobile/history-derive.js parseBlocks），
@@ -1177,6 +1299,16 @@ func (a *agentAPI) SteerPrompt(sessionID, text string) error {
 	return nil
 }
 
+// SteerPromptWithID 插话并带上待发行 id（消费后据此从 inbox 出队并广播）。
+func (a *agentAPI) SteerPromptWithID(sessionID, id, clientMessageID, text string) error {
+	ctl, ok := a.controlIf(sessionID)
+	if !ok {
+		return aihub.ErrNoActiveTurn
+	}
+	ctl.SteerWithID(id, clientMessageID, text)
+	return nil
+}
+
 // QueuePrompt 排队：当前回合结束后再执行。
 func (a *agentAPI) QueuePrompt(sessionID, text string) error {
 	ctl, ok := a.controlIf(sessionID)
@@ -1185,6 +1317,28 @@ func (a *agentAPI) QueuePrompt(sessionID, text string) error {
 	}
 	ctl.Queue(text)
 	return nil
+}
+
+// QueuePromptWithID 排队并带上待发行 id（转正后据此出队并广播）。
+func (a *agentAPI) QueuePromptWithID(sessionID, id, clientMessageID, text string) error {
+	ctl, ok := a.controlIf(sessionID)
+	if !ok {
+		return aihub.ErrNoActiveTurn
+	}
+	ctl.QueueWithID(id, clientMessageID, text)
+	return nil
+}
+
+// dequeue 把一条已消费的待发行从 inbox 摘掉，并广播最新快照。
+//
+// 不摘的后果：队列条会一直挂着那条「已交给 AI」的消息，用户看着像没发出去。
+func (a *agentAPI) dequeue(sessionID, id string) {
+	if a.inbox == nil || id == "" {
+		return
+	}
+	if _, ok := a.inbox.Remove(sessionID, id); ok && a.publishQueue != nil {
+		a.publishQueue(sessionID)
+	}
 }
 
 // IsRunning 报告会话是否正在执行回合。
@@ -1222,7 +1376,7 @@ func (a *agentAPI) Messages(sessionID string) []any {
 		return []any{}
 	}
 	defer sess.Close()
-	out, _ := projectMessages(sess, 0)
+	out, _ := a.projectMessages(sess, 0)
 	for _, c := range sess.Commands {
 		out = append(out, map[string]any{"id": c.ID, "kind": "command", "name": c.Name, "status": "done", "resultKind": c.ResultKind, "text": c.Text, "seq": c.Seq, "time": c.Time})
 	}
@@ -1232,6 +1386,16 @@ func (a *agentAPI) Messages(sessionID string) []any {
 			y, _ := asInt64(out[j].(map[string]any)["seq"])
 			return x < y
 		})
+	}
+	// ★ 诊断：这次下发的 user item 里有多少张图、有几张带 attachmentId。
+	//
+	// 「真机发图卡死」排查用 —— 一行就能分清「服务端没发图」还是「App 没认」：
+	//   images=0 refs=0            → 服务端这条消息压根没有图（历史行丢了字节）
+	//   images>0 hasAttachmentId   → 走懒加载（App 该按 id 去 /session/attachment 取）
+	//   images>0 无 attachmentId   → 内联兜底（老数据）
+	if imgs, withRef := countProjectedImages(out); imgs > 0 {
+		fmt.Fprintf(os.Stderr, "%s session/messages sid=%s images=%d withAttachmentId=%d\n",
+			time.Now().Format("15:04:05"), sessionID, imgs, withRef)
 	}
 	// 老会话的消息没有全局 Seq：把 LastSeq 抬到消息条数，保证后续分配不撞号。
 	a.syncSeqFloor(sess)
@@ -1253,13 +1417,54 @@ func (a *agentAPI) TurnStepHistory(sessionID string, turn int64) ([]any, []any, 
 	if sess.Meta.ID != sessionID {
 		return nil, nil, false
 	}
-	items, results := projectMessages(sess, turn)
+	items, results := a.projectMessages(sess, turn)
 	start, end := sess.TurnSeqOf(turn)
 	return items, results, len(items) > 0 || start > 0 || end > 0
 }
 
-// onlyTurn=0 为原有全量消息；步骤页仅折目标轮，避免不同轮复用 callId 时串结果。
+// countProjectedImages 统计投影结果里 user 条目的图片数与带 attachmentId 的数量
+// （诊断用，见 Messages()）。
+func countProjectedImages(items []any) (total, withRef int) {
+	for _, it := range items {
+		m, _ := it.(map[string]any)
+		if m == nil || m["role"] != "user" {
+			continue
+		}
+		list, _ := m["images"].([]any)
+		for _, raw := range list {
+			img, _ := raw.(map[string]any)
+			if img == nil {
+				continue
+			}
+			total++
+			if id, _ := img["attachmentId"].(string); id != "" {
+				withRef++
+			}
+		}
+	}
+	return total, withRef
+}
+
+// projectMessages 是 projectMessagesWith 的便捷入口：不做引用可用性检查（引用一律
+// 按「还在」处理）。单测与不需要降级的调用方用它。
 func projectMessages(sess *session.Session, onlyTurn int64) ([]any, []any) {
+	return projectMessagesWith(nil, sess, onlyTurn)
+}
+
+// projectMessages 是带附件可用性检查的版本（投影层**不读字节**，只判存在）。
+func (a *agentAPI) projectMessages(sess *session.Session, onlyTurn int64) ([]any, []any) {
+	if a == nil {
+		return projectMessagesWith(nil, sess, onlyTurn)
+	}
+	return projectMessagesWith(a.attachmentAvailable, sess, onlyTurn)
+}
+
+// projectMessagesWith 是真正的投影实现。
+//
+// available 可空；非空时用来判断图片引用的字节还在不在 —— 不在就降级成
+// `unavailableImages`（DSH history-derive.js:793-805 的口径：给 attachmentId 让
+// 手机重试），而不是丢整条消息或回 500。
+func projectMessagesWith(available func(string) bool, sess *session.Session, onlyTurn int64) ([]any, []any) {
 	var results []any
 	out := make([]any, 0, len(sess.Messages))
 	// ── 轮号边界：以 turn/start 的 seq 为准（对齐 DSH 的 turnOfSeq） ──────────
@@ -1319,7 +1524,10 @@ func projectMessages(sess *session.Session, onlyTurn int64) ([]any, []any) {
 	msgTurn := make([]int64, len(sess.Messages))
 	turnOf := int64(1)
 	for i, m := range sess.Messages {
-		if m.Role == llm.RoleUser && i > 0 {
+		// ★ 插话行（Placement=steering）**不开新一轮**：它是在本轮中途注入的，
+		//   进 next-step 而不是 next-turn。数成新一轮会让它跑到本轮开头前面去
+		//   —— 插话因此可能被错误投影到当前轮开头。
+		if m.Role == llm.RoleUser && i > 0 && m.Placement != "steering" {
 			turnOf++
 		}
 		if t := turnOfSeq(m.Seq); t > 0 {
@@ -1475,6 +1683,75 @@ func projectMessages(sess *session.Session, onlyTurn int64) ([]any, []any) {
 		//   少了它，**刚结束那一轮**的 opener 仍停在本地行上 → 过程区空白（历史轮次正常）。
 		if m.Role == llm.RoleUser && m.ClientMessageID != "" {
 			item["clientMessageId"] = m.ClientMessageID
+			// 投递身份：DSH 的 history-derive 从 source.rpcId 的 `mobile:` 前缀折出
+			// clientMessageId，App 用它把本地乐观行认领成权威条目（排队/插话行同理）。
+			item["source"] = map[string]any{
+				"kind": "user", "rpcId": "mobile:" + m.ClientMessageID,
+				"clientMessageId": m.ClientMessageID,
+			}
+		}
+		// ★ 插话行（Placement=steering）：必须显式标记，App 才不会把它当成本轮开头的
+		//   普通用户气泡画在错误位置（Boss 反馈「插话位置不对」的根因之一）。
+		if m.Role == llm.RoleUser && m.Placement != "" {
+			item["placement"] = m.Placement
+		}
+		// ── 图片（对齐 DSH history-derive.js:779-820）──
+		//
+		// 用户的图与 read_image 工具图在 DSH 里是**同一种形状**（它把两者合进同一个
+		// images 数组），所以这里也统一按引用产出。
+		//
+		// ★ `attachmentId` 与 `data` **互斥**（DSH :791）：有引用就绝不带 data ——
+		//   两个都给等于把懒加载的好处又丢了，`session/messages` 又得背图片字节。
+		if m.Role == llm.RoleUser {
+			images := []any{}
+			unavailable := []any{}
+			for _, ref := range m.Attachments {
+				if ref.AttachmentID == "" || ref.MediaType == "" {
+					continue // 认不出 mediaType 的按 DSH 口径丢掉（imageEntryOf 返回 null）
+				}
+				entry := map[string]any{"mediaType": ref.MediaType, "attachmentId": ref.AttachmentID}
+				if ref.Name != "" {
+					entry["name"] = ref.Name
+				}
+				// 宽高必须成对给：手机靠它在挂载那一帧就占好位置（DSH imageDimsOf 注释）。
+				if ref.Width > 0 && ref.Height > 0 {
+					entry["width"], entry["height"] = ref.Width, ref.Height
+				}
+				if ref.Bytes > 0 {
+					entry["bytes"] = ref.Bytes
+				}
+				// 字节不在了：降级成重试元数据（不丢整条、不报错、不回 500）。
+				if available != nil && !available(ref.AttachmentID) {
+					retry := map[string]any{"attachmentId": ref.AttachmentID, "mediaType": ref.MediaType}
+					if ref.Name != "" {
+						retry["name"] = ref.Name
+					}
+					unavailable = append(unavailable, retry)
+					continue
+				}
+				images = append(images, entry)
+			}
+			if len(images) > 0 {
+				item["images"] = images
+			}
+			if len(unavailable) > 0 {
+				item["unavailableImages"] = unavailable
+			}
+			// 内联兜底：只有 data URL、没有引用的**历史行**才走这条（DSH :791 的
+			// 「无 attachmentId 才给 data」出口）。这条兜底不能删 —— 老日志里就有
+			// 直接带字节的块。
+			if len(m.Attachments) == 0 && len(m.Images) > 0 {
+				inline := []any{}
+				for _, dataURL := range m.Images {
+					entry := imageEntryFromDataURL(dataURL)
+					if raw, _ := entry["data"].(string); raw != "" {
+						inline = append(inline, entry)
+					}
+				}
+				if len(inline) > 0 {
+					item["images"] = inline
+				}
+			}
 		}
 		// read_image 等工具产出的图片：挂到含该 tool-call 的 assistant 条目的 images
 		// （DSH history-derive 的 toolImages 同口径；App 把 item.images 画在气泡上方）。
@@ -1874,7 +2151,7 @@ func (a *agentAPI) persist(sess *session.Session, messages []llm.Message, userSe
 // newRunner 为移动端请求构造 Runner。
 //
 // 按会话记录的 (provider, model) 选端点与密钥——不同 provider 可以有同名模型
-// （longcat / longcat2 都提供 LongCat-2.6-Flash-Preview），只有 model 不够。
+// （不同 provider 可提供同一个模型），只有 model 不够。
 func (a *agentAPI) newRunner(sessionID string) *agent.Runner {
 	providerName, model := a.cfg.Active, a.cfg.Model
 	if sessionID != "" {
@@ -3051,7 +3328,7 @@ func (a *agentAPI) takeClientMessageID(sessionID string) string {
 
 // imageEntryFromDataURL 把 data URL 折成 App 认的图片条目（mediaType + **裸 base64**）。
 //
-// ★ App 自己拼 data URI（app.js:698530 附近 `'data:' + mediaType + ';base64,' + data`），
+// ★ App 自己拼 data URI（`'data:' + mediaType + ';base64,' + data`），
 //
 //	所以条目里的 data 必须是裸 base64；之前我们塞完整 data URL，App 会拼成
 //	`data:image/png;base64,data:image/png;base64,...` → 缩略图/大图都显示不出来。
@@ -3075,4 +3352,17 @@ func rawBase64Of(s string) string {
 		}
 	}
 	return s
+}
+
+// mapKeysOf 返回一个 map 的键名（排序后，逗号分隔），只用于诊断日志（不打值）。
+func mapKeysOf(m map[string]any) string {
+	if len(m) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return strings.Join(keys, ",")
 }

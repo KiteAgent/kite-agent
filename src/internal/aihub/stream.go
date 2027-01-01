@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -170,6 +171,9 @@ type EventBus struct {
 	subs        map[string]map[chan []byte]struct{}
 	activeSteps sync.Map                   // sessionID → *TurnStepWriter；只在 sendTurn 期间存在
 	recentSteps map[string]*recentStepRefs // 受 mu 保护；仅短期保留上一轮的精确位置
+	// shed 是丢掉的增量帧数（可丢）；dropped 是没能送出的控制帧数（不该发生）。
+	shed    atomic.Int64
+	dropped atomic.Int64
 }
 
 // NewEventBus 构造广播器。
@@ -179,7 +183,15 @@ func NewEventBus() *EventBus {
 
 // Subscribe 订阅某个会话的事件。返回取消函数。
 func (b *EventBus) Subscribe(sessionID string) (<-chan []byte, func()) {
-	ch := make(chan []byte, 256)
+	// 缓冲深度：**必须装得下一轮爆发的草稿增量**。
+	//
+	// 实测踩过（2027-01）：一轮 707 条 text-delta 在几百毫秒内推完，256 深的缓冲被
+	// 灌满后 `Publish` 开始丢增量 —— 正文因此**丢字**（合并只能把已有的增量并起来，
+	// 丢掉的字找不回来）。丢字在界面上通常会被收尾的 assistant/message 覆盖，
+	// 但「宁可慢一点也不能少字」更稳，所以缓冲按最坏一轮的量级开。
+	//
+	// 4096 × 约 200B ≈ 800KB/订阅者，可以接受；真超了仍会计入 Shed() 并在流日志里露出来。
+	ch := make(chan []byte, subscribeBuffer)
 	b.mu.Lock()
 	set, ok := b.subs[sessionID]
 	if !ok {
@@ -202,21 +214,112 @@ func (b *EventBus) Subscribe(sessionID string) (<-chan []byte, func()) {
 	return ch, cancel
 }
 
+// subscribeBuffer 是每条流订阅的缓冲深度（见 Subscribe 的注释）。
+const subscribeBuffer = 4096
+
+// publishBlockTimeout 是控制帧在订阅缓冲满时最多等多久。
+//
+// 常见量级：通道 256 深、每帧几百字节，2 秒足够订阅者把积压吐出去。
+const publishBlockTimeout = 2 * time.Second
+
+// droppableFrame 报告这一帧丢了会不会影响正确性。
+//
+// 对齐 DSH stream.js 的 `push`：`writeSse` 会区分 `shed`（增量可丢）与
+// `needDrain`（控制帧必须等底层消化完），控制帧绝不允许因为「写得慢」而消失。
+//
+// 实测踩过（「实时流卡住」）：缓冲满时把 `turn/end` 一起丢了，App 收不到收尾
+// 信号，界面永远停在「正在处理，用时 1 秒」，只能等它自己重连拉历史才看到结果。
+func droppableFrame(frame []byte) bool {
+	var outer map[string]any
+	if err := json.Unmarshal(frame, &outer); err != nil {
+		return false // 解不开的帧按不可丢处理：宁可等，不可静默丢。
+	}
+	ev := outer
+	if t, _ := outer["type"].(string); t == "session/event" {
+		inner, ok := outer["event"].(map[string]any)
+		if !ok {
+			return false
+		}
+		ev = inner
+	}
+	t, _ := ev["type"].(string)
+	switch t {
+	case "assistant/chunk", "reasoning-delta", "text-delta":
+		return true
+	}
+	return false
+}
+
 // Publish 向某个会话广播一帧。
 //
-// 非阻塞：订阅者跟不上就丢帧（草稿增量可丢，控制帧不该丢——
-// 但简化实现里统一丢弃，靠心跳保活）。
+// **只有增量可丢**：`assistant/chunk` 这类草稿帧在订阅者跟不上时直接丢；
+// `turn/start`、`turn/end`、`assistant/message`、`session/queue`、审批卡等控制帧
+// 会等订阅者腾出位置（上限 publishBlockTimeout），等不到才计一次 dropped。
+//
+// 以前是「统一非阻塞、满了就丢」，于是长回复把 256 深的缓冲灌满后，
+// 收尾的 turn/end 被第一个丢掉 —— App 永远等不到它。
 func (b *EventBus) Publish(sessionID string, frame []byte) {
 	b.mu.Lock()
-	defer b.mu.Unlock() // 与断线取消订阅互斥；下方只做非阻塞发送。
-	set := b.subs[sessionID]
-	for ch := range set {
+	targets := make([]chan []byte, 0, len(b.subs[sessionID]))
+	for ch := range b.subs[sessionID] {
+		targets = append(targets, ch)
+	}
+	b.mu.Unlock()
+
+	droppable := droppableFrame(frame)
+	for _, ch := range targets {
 		select {
 		case ch <- frame:
+			continue
 		default:
-			// 缓冲满：丢这一帧，不让生产者阻塞
+			// 缓冲满：下面按「增量可丢、控制帧必须到」处理。
+		}
+		if droppable {
+			b.shed.Add(1)
+			continue
+		}
+		// 控制帧：先从队首挪走**一个增量帧**腾位置（订阅者卡住时也可能发生）。
+		// 队首若不是增量帧（比如另一条控制帧），原样放回，顺序不变。
+		evicted := false
+		select {
+		case head := <-ch:
+			if droppableFrame(head) {
+				b.shed.Add(1)
+				evicted = true
+			} else {
+				select {
+				case ch <- head:
+				default:
+				}
+			}
+		default:
+		}
+		if evicted {
+			select {
+			case ch <- frame:
+				continue
+			default:
+			}
+		}
+		select {
+		case ch <- frame:
+		case <-time.After(publishBlockTimeout):
+			b.dropped.Add(1)
 		}
 	}
+}
+
+// Shed 返回被丢弃的增量帧数（可丢，仅用于观测）。
+func (b *EventBus) Shed() int64 { return b.shed.Load() }
+
+// Dropped 返回没能送出的**控制帧**数（不该发生；>0 说明订阅者长期不消费）。
+func (b *EventBus) Dropped() int64 { return b.dropped.Load() }
+
+// SubscriberCount 返回某会话当前的订阅者数（用于排障日志）。
+func (b *EventBus) SubscriberCount(sessionID string) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.subs[sessionID])
 }
 
 // HasSubscribers 报告是否有订阅者。
@@ -411,11 +514,40 @@ func (s *Server) registerCoreStreams() {
 //  2. 回放 `seq > resumeSeq` 的历史（断线续传靠这个），按 seq 升序。
 //  3. 转实时帧，并用 `seq <= lastDeliveredSeq` 去重（回放与实时会重叠）。
 //  4. 没有回合在跑时保持连接、只发心跳（App 用它判断「流是活的」）。
-func (s *Server) handleSessionStream(ctx *Ctx, w http.ResponseWriter) error {
+func (s *Server) handleSessionStream(ctx *Ctx, w http.ResponseWriter) (err error) {
 	sessionID := ctx.Params.Get("sessionId")
 	if sessionID == "" {
 		return fmt.Errorf("缺少 sessionId")
 	}
+	// ── 流生命周期诊断（2027-01「实时流卡住」排查）──
+	//
+	// 以前只有「建立」日志，断开一点痕迹都没有：无法区分「我们主动关」还是「App 关」，
+	// 只能靠猜。这里在返回时统一记：原因、持续时长、最后送出的 seq、订阅者数、总线丢弃数。
+	startedAt := time.Now()
+	var lastDelivered int64
+	closedBy := ""
+	// clientGone 表示客户端已经走了（ctx 取消）。DSH 用 res.on('close') 单独记这一格：
+	// 收尾时它不该再写 resync-required（写了也白写），日志里也要分清谁先动的手。
+	clientGone := false
+	defer func() {
+		reason := closedBy
+		if reason == "" {
+			if err != nil {
+				reason = "写出错: " + err.Error()
+			} else {
+				reason = "正常结束"
+			}
+		}
+		subs := 0
+		var shed, dropped int64
+		if s.Bus != nil {
+			subs = s.Bus.SubscriberCount(sessionID)
+			shed, dropped = s.Bus.Shed(), s.Bus.Dropped()
+		}
+		s.log("stream %s: end reason=%s dur=%s lastSeq=%d subs=%d busShed=%d busDropped=%d",
+			sessionID, reason, time.Since(startedAt).Round(time.Millisecond),
+			lastDelivered, subs, shed, dropped)
+	}()
 
 	// 断线续传游标（对齐 DSH 的 parseResumeSeq）：
 	//   1) Last-Event-ID 头（形如 `<sessionId>:<seq>`）
@@ -451,36 +583,16 @@ func (s *Server) handleSessionStream(ctx *Ctx, w http.ResponseWriter) error {
 	frameBatch := ctx.Params.Get("frameBatch") == "1"
 	s.log("stream %s: seal=%v keys.down=%v frameBatch=%v resumeSeq=%d",
 		sessionID, seal != nil, hasKeys, frameBatch, resumeSeq)
+	// 交付水位从游标起算（DSH stream.js:526 `lastDeliveredSeq = resumeSeq ?? 0`）。
+	//
+	// 不这么做的后果：回放会把水位推到历史末尾，之后**序号小于等于它**的实时帧
+	// （新一轮的 turn/start、assistant/message、turn/end）会被去重整条丢掉，
+	// App 就停在「正在处理」不动，只能等下次重连拉历史。
+	lastDelivered = resumeSeq
 
 	// 帧要加密时必须先声明 x-dsh-proto: 2，再写头（见 StartSSEWithProto 注释）。
 	if err := StartSSEWithProto(w, seal != nil); err != nil {
 		return err
-	}
-
-	// ── 合帧（对齐 DSH lib/shared/sse-write.js）──
-	//
-	//  1. 只并 `assistant/chunk`（isBatchablePayload 只认这一个类型）。
-	//     其它帧（turn/*、assistant/message、心跳…）先把攒着的增量 flush 掉再直发，
-	//     否则「正在处理」的收尾信号会被拖累到下一拍甚至下一轮心跳。
-	//  2. 窗口 40ms（BATCH_WINDOW_MS）或攒够 8 条（BATCH_MAX_EVENTS）就 flush。
-	//  3. 合帧体是 `{type:'batch', events:[内层事件…]}`，一条 SSE 记录。
-	var (
-		pending    []any
-		batchTimer *time.Timer
-		batchCh    <-chan time.Time
-	)
-	flushBatch := func() error {
-		if batchTimer != nil {
-			batchTimer.Stop()
-			batchTimer = nil
-			batchCh = nil
-		}
-		if len(pending) == 0 {
-			return nil
-		}
-		events := pending
-		pending = nil
-		return writeSSEFrameID(w, map[string]any{"type": "batch", "events": events}, seal, "")
 	}
 
 	// writeEvent 写一条**内层事件**：
@@ -504,6 +616,107 @@ func (s *Server) handleSessionStream(ctx *Ctx, w http.ResponseWriter) error {
 		return writeSSEFrameID(w, ev, seal, id)
 	}
 
+	// ── 草稿合并缓冲（逐条对齐 DSH stream.js:361-434 createDraftBuffer）──
+	//
+	// 为什么必须有：App 每收一帧 `assistant/chunk` 就重渲染一次。实测一轮 707 条
+	// 增量直接推给手机 → React 撑死、界面卡死（Boss 手动杀 App 才恢复）。
+	//
+	//  1. **按 key 合并**（DSH chunkKeyOf）：key = `turn:step:chunk.index:chunk.type`。
+	//     命中同一 key 时并进**已攒着的那一条**（不是新增），文本增量拼接 `text`。
+	//     `index` 不是数字的帧 key 为空，不参与合并（保持语义边界）。
+	//  2. **只并两类**（DSH mergeDraft）：`text-delta` 拼接正文；`tool-call-delta`
+	//     只保留身份字段（参数正文本来就不在帧里）。其它类型一律不并。
+	//  3. 窗口 200ms（DRAFT_FLUSH_MS），字节到 1024（DRAFT_FLUSH_BYTES）就冲刷 ——
+	//     **不看条数**：以前「攒够 8 条立刻发」会把合并彻底打散。
+	//  4. **顺序**：任何非草稿帧写之前先 `flushAll`（DSH 原话：否则攒着的正文会跑到
+	//     收尾的 assistant/message 后面）。
+	//  5. **不丢**：收尾（正常/断开/错误）必刷。
+	const (
+		draftFlushMs    = 200 * time.Millisecond
+		draftFlushBytes = 1024
+	)
+	type draftItem struct {
+		key   string
+		ev    map[string]any
+		bytes int
+	}
+	var (
+		pending      []*draftItem
+		byKey        = map[string]*draftItem{}
+		pendingBytes int
+		batchTimer   *time.Timer
+		batchCh      <-chan time.Time
+	)
+	stopDraftTimer := func() {
+		if batchTimer != nil {
+			batchTimer.Stop()
+			batchTimer = nil
+			batchCh = nil
+		}
+	}
+	// writeDraft 把攒着的草稿按客户端口径写出去：
+	// `frameBatch=1` 的客户端收一帧 `{type:'batch', events:[…]}`（少一次加密与写套接字），
+	// 老客户端照旧一条一条收（行为不变）。
+	writeDraft := func(events []map[string]any) error {
+		if len(events) == 0 {
+			return nil
+		}
+		if frameBatch {
+			return writeSSEFrameID(w, map[string]any{"type": "batch", "events": events}, seal, "")
+		}
+		for _, ev := range events {
+			if err := writeEvent(ev); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	flushBatch := func() error {
+		stopDraftTimer()
+		if len(pending) == 0 {
+			return nil
+		}
+		events := make([]map[string]any, 0, len(pending))
+		for _, it := range pending {
+			events = append(events, it.ev)
+			if it.key != "" {
+				delete(byKey, it.key)
+			}
+		}
+		pending = nil
+		pendingBytes = 0
+		return writeDraft(events)
+	}
+	// acceptDraft 收一条草稿增量：能并就并进已攒的那条，不能并就新起一条。
+	acceptDraft := func(ev map[string]any) error {
+		key := chunkKeyOf(ev)
+		if key != "" {
+			if it := byKey[key]; it != nil {
+				if merged := mergeDraft(it.ev, ev); merged != nil {
+					pendingBytes += jsonBytes(merged) - it.bytes
+					it.ev = merged
+					it.bytes = jsonBytes(merged)
+					return nil
+				}
+			}
+		}
+		it := &draftItem{key: key, ev: ev, bytes: jsonBytes(ev)}
+		pending = append(pending, it)
+		if key != "" {
+			byKey[key] = it
+		}
+		pendingBytes += it.bytes
+		// 字节到顶就冲刷（**不看条数**）；否则等 200ms 窗口。
+		if pendingBytes >= draftFlushBytes {
+			return flushBatch()
+		}
+		if batchTimer == nil {
+			batchTimer = time.NewTimer(draftFlushMs)
+			batchCh = batchTimer.C
+		}
+		return nil
+	}
+
 	// route 按 DSH 口径把一帧内层事件发出去（合帧 / 直发）。
 	route := func(ev map[string]any) error {
 		t, _ := ev["type"].(string)
@@ -521,24 +734,35 @@ func (s *Server) handleSessionStream(ctx *Ctx, w http.ResponseWriter) error {
 				}
 			}
 		}
-		if frameBatch && t == "assistant/chunk" {
-			pending = append(pending, ev)
-			if len(pending) >= 8 {
-				return flushBatch()
-			}
-			if batchTimer == nil {
-				batchTimer = time.NewTimer(40 * time.Millisecond)
-				batchCh = batchTimer.C
-			}
-			return nil
+		// 草稿增量：进合并缓冲（**不看 frameBatch**，合并本身与外壳无关）。
+		if t == "assistant/chunk" {
+			return acceptDraft(ev)
 		}
+		// 非草稿帧：先把攒着的草稿刷出去，保证「正文在收尾帧之前」。
 		if err := flushBatch(); err != nil {
 			return err
 		}
 		return writeEvent(ev)
 	}
 	// 收尾一定把攒着的增量放出去（否则最后几十毫秒的正文会丢）。
-	defer func() { _ = flushBatch() }()
+	//
+	// 顺带补一帧 `session/resync-required {final:true}`，对齐 DSH stream.js:820-828：
+	//
+	//	明确告诉客户端「流到此为止，请带 lastSeq 重连」：它会走已验证可用的 replay
+	//	路径补上缺口，而不是把静默断流当成正常状态。
+	//
+	// 我们以前什么都不发，客户端只看到连接断开，分不清「正常收尾」与「有缺口要补」。
+	// 客户端已经走了（closedBy 非空）、写失败、或本来就要回错误时不写 —— 那是白写。
+	defer func() {
+		_ = flushBatch()
+		if clientGone || closedBy != "" || err != nil || w == nil {
+			return
+		}
+		_ = writeSSEFrameID(w, map[string]any{
+			"type": "session/resync-required", "sessionId": sessionID,
+			"oldestSeq": lastDelivered + 1, "final": true,
+		}, seal, "")
+	}()
 
 	// ── 过程清单（`session/live-steps`）──
 	//
@@ -592,12 +816,15 @@ func (s *Server) handleSessionStream(ctx *Ctx, w http.ResponseWriter) error {
 	defer cancel()
 
 	// 2) 回放历史：把每条消息折成 DSH 的内层事件。
-	var lastDelivered int64
 	var history []map[string]any
 	if s.History != nil {
 		var replay []map[string]any
 		for _, item := range s.History(sessionID) {
 			if item["kind"] == "command" {
+				// 命令帧**照常回放**（与消息帧的区别对待是有意的）：
+				// 一条命令只有 run/done 两帧、量级很小，却是 App 重连后唯一能拿到
+				// 命令输出的通道（见 TestMobileCommandHistory 的 `cmdReplay(_, 0)`）。
+				// 真正拖垮重连的是消息帧（该会话 lastSeq 已 761），那个在 writeReplay 里拦。
 				if (item["type"] == "command/run" || item["type"] == "command/done") && eventSeq(item) > resumeSeq {
 					replay = append(replay, map[string]any{"type": item["type"], "seq": item["seq"], "time": item["time"], "data": item["data"]})
 				}
@@ -677,7 +904,13 @@ func (s *Server) handleSessionStream(ctx *Ctx, w http.ResponseWriter) error {
 		}
 
 		writeReplay := func(ev map[string]any, seq int64) error {
-			if seq <= resumeSeq {
+			// ★ 对齐 DSH stream.js:582：`if (resumeSeq != null && resumeSeq > 0)` 才回放。
+			//
+			// 没有续传游标时**不回放历史**，只发开流快照（过程清单），正文由 App 自己
+			// 去 /session/messages 拉。以前这里 resumeSeq=0 会把整段历史（该会话
+			// lastSeq 已 761）每重连一次推一遍：既拖慢首屏，又把 256 深的订阅缓冲灌满，
+			// 顺带把收尾的 turn/end 挤掉（见 Publish 的丢弃策略）。
+			if resumeSeq <= 0 || seq <= resumeSeq {
 				return nil
 			}
 			replay = append(replay, ev)
@@ -732,6 +965,27 @@ func (s *Server) handleSessionStream(ctx *Ctx, w http.ResponseWriter) error {
 				return err
 			}
 			lastDelivered = eventSeq(ev)
+		}
+
+		// 回放缺口：游标比我们手上最早的 seq 还老，或比当前水位还新（会话被重建过）。
+		//
+		// 对齐 DSH stream.js:585-590：回放不出连续区间时补一帧
+		// `session/resync-required`，让客户端走「重新拉快照」而不是把缺口当成正常状态。
+		if resumeSeq > 0 {
+			oldest := int64(0)
+			for _, m := range history {
+				if seq := msgSeqOf(m, 0); seq > 0 && (oldest == 0 || seq < oldest) {
+					oldest = seq
+				}
+			}
+			if oldest > 0 && resumeSeq+1 < oldest {
+				if err := route(map[string]any{
+					"type": "session/resync-required", "sessionId": sessionID,
+					"oldestSeq": oldest,
+				}); err != nil {
+					return err
+				}
+			}
 		}
 	}
 
@@ -792,8 +1046,11 @@ func (s *Server) handleSessionStream(ctx *Ctx, w http.ResponseWriter) error {
 
 	// 3) 先回一帧「已订阅」+ 心跳，让 App 立刻知道流通了
 	//    这两个是顶层控制帧，直接写（不进 batch）。
+	//
+	// ★ items 必须是**当前真实快照**：App 用它初始化排队条。回空数组等于告诉它
+	//   「没有待发消息」，之后 Server.PublishQueue 推的增量会与本地基线对不上。
 	if err := writeEvent(map[string]any{
-		"type": "session/queue", "sessionId": sessionID, "items": []any{},
+		"type": "session/queue", "sessionId": sessionID, "items": s.QueueItems(sessionID),
 	}); err != nil {
 		return err
 	}
@@ -809,6 +1066,9 @@ func (s *Server) handleSessionStream(ctx *Ctx, w http.ResponseWriter) error {
 	for {
 		select {
 		case <-ctx.R.Context().Done():
+			// 客户端断开（或本进程在关）：这是「App 关」的一条直接证据。
+			closedBy = "客户端断开(ctx.Done)"
+			clientGone = true
 			return nil
 		case frame := <-ch:
 			var outer map[string]any
@@ -964,6 +1224,20 @@ func (s *Server) handleSessionStream(ctx *Ctx, w http.ResponseWriter) error {
 				return err
 			}
 		case <-ticker.C:
+			// 注释帧 + 数据帧，两样都发（对齐 DSH stream.js:485-505）。
+			//
+			// 注释行客户端看不见，所以 DSH 每一拍**再**补一帧 session/heartbeat，
+			// 并在注释里写明「App 靠『最近真的收到过帧』判断这条流还在说话」——
+			// 也就是说判活数的是帧，不是注释。我们照抄两样，纯粹为了与 DSH 逐字节一致，
+			// 不指望注释本身能保活。
+			if _, werr := w.Write([]byte(": keepalive\n\n")); werr == nil {
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+			} else {
+				closedBy = "写出错: " + werr.Error()
+				return werr
+			}
 			if err := writeEvent(map[string]any{
 				"type": "session/heartbeat", "sessionId": sessionID, "at": time.Now().UnixMilli(),
 			}); err != nil {
@@ -1169,4 +1443,113 @@ func toInt64(v any) (int64, bool) {
 		return i, err == nil
 	}
 	return 0, false
+}
+
+// ── 草稿增量的合并键与合并规则（对齐 DSH stream.js:322-355）──
+
+// chunkKeyOf 是草稿增量的合并键：同一步、同一块、同一类型才可并。
+//
+// `chunk.index` 不是数字时返回空串 —— 那种帧不参与合并（它可能带着语义边界，
+// 合并等于把边界抹掉）。
+func chunkKeyOf(ev map[string]any) string {
+	d, _ := ev["data"].(map[string]any)
+	if d == nil {
+		return ""
+	}
+	c, _ := d["chunk"].(map[string]any)
+	if c == nil {
+		return ""
+	}
+	idx, ok := toInt64(c["index"])
+	if !ok {
+		return ""
+	}
+	turn, _ := toInt64(d["turn"])
+	step, _ := toInt64(d["step"])
+	typ, _ := c["type"].(string)
+	if typ == "" {
+		return ""
+	}
+	return fmt.Sprintf("%d:%d:%d:%s", turn, step, idx, typ)
+}
+
+// mergeDraft 把后到的增量并进已经攒着的那一帧；不可并返回 nil。
+//
+// 只并「客户端按块序号累积」的两类：
+//   - `text-delta`：正文拼接（**必须**逐字累加，不能丢也不能重）；
+//   - `tool-call-delta`：参数正文本来就不在帧里，这一帧只剩身份字段，带上后一帧的时间即可。
+//
+// 其余类型（`block-start`/`block-end` 等）一律不并 —— 它们带着语义边界。
+func mergeDraft(into, from map[string]any) map[string]any {
+	a, aok := chunkOf(into)
+	b, bok := chunkOf(from)
+	if !aok || !bok {
+		return nil
+	}
+	at, _ := a["type"].(string)
+	bt, _ := b["type"].(string)
+	if at == "" || at != bt {
+		return nil
+	}
+	switch at {
+	case "text-delta":
+		as, aIsStr := a["text"].(string)
+		bs, bIsStr := b["text"].(string)
+		if !aIsStr || !bIsStr {
+			return nil
+		}
+		merged := cloneMap(a)
+		merged["text"] = as + bs
+		return replaceChunk(into, from, merged)
+	case "tool-call-delta":
+		// 身份字段（index/type/id…）沿用先到的那份。
+		return replaceChunk(into, from, cloneMap(a))
+	}
+	return nil
+}
+
+// chunkOf 取一帧里的 data.chunk。
+func chunkOf(ev map[string]any) (map[string]any, bool) {
+	d, ok := ev["data"].(map[string]any)
+	if !ok || d == nil {
+		return nil, false
+	}
+	c, ok := d["chunk"].(map[string]any)
+	if !ok || c == nil {
+		return nil, false
+	}
+	return c, true
+}
+
+// replaceChunk 用新的 chunk 替换 `into` 里的那份，并把时间更新成 `from` 的
+// （合并后的帧代表「到此刻为止」，时间戳要跟着走）。
+func replaceChunk(into, from, chunk map[string]any) map[string]any {
+	out := cloneMap(into)
+	out["time"] = from["time"]
+	d, ok := into["data"].(map[string]any)
+	if !ok {
+		return out
+	}
+	nd := cloneMap(d)
+	nd["chunk"] = chunk
+	out["data"] = nd
+	return out
+}
+
+// cloneMap 做一层浅拷贝（合并只替换顶层键，够用且不改动入参）。
+func cloneMap(m map[string]any) map[string]any {
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+// jsonBytes 是合帧的字节口径（与 DSH 的 `Buffer.byteLength(JSON.stringify(…))` 一致）。
+func jsonBytes(ev map[string]any) int {
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		return 0
+	}
+	return len(raw)
 }

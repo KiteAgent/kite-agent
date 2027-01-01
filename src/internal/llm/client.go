@@ -14,7 +14,7 @@ import (
 
 // Client 是 OpenAI 兼容聊天补全客户端。
 type Client struct {
-	// BaseURL 形如 https://api.longcat.com/openai/v1（不含末尾斜杠）。
+	// BaseURL 形如 https://api.openai.com/v1（不含末尾斜杠）。
 	BaseURL string
 	// APIKey 放进 Authorization: Bearer。
 	APIKey string
@@ -208,7 +208,7 @@ func (c *Client) consumeStream(ctx context.Context, r io.Reader, onEvent func(Ev
 			Choices []struct {
 				Delta struct {
 					Content string `json:"content"`
-					// reasoning_content 是 LongCat / DeepSeek 等返回思考内容的字段名
+					// reasoning_content 是部分兼容端点返回思考内容的字段名
 					ReasoningContent string `json:"reasoning_content"`
 					ToolCalls        []struct {
 						Index    int    `json:"index"`

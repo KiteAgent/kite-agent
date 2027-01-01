@@ -23,7 +23,7 @@ import (
 //
 // ★ 这些是**顶层帧**，不是 session/event：App 的 deliverFrame 在交给会话
 //
-//	sink 之前就先认 `approval/requested`（见反编译 app.js:1586084-1586394）。
+//	sink 之前就先认 `approval/requested`，这是顶层控制帧。
 //	所以发布到 bus 时不能用 session/event 外壳包起来。
 type approvalBroker struct {
 	mu      sync.Mutex

@@ -208,7 +208,7 @@ func TestListSessionsShapeMatchesDSH(t *testing.T) {
 // message 对象，source.rpcId = mobile:<clientMessageId>），否则 App 的
 // messageFromEvent 读不到 content/source，整条事件被丢弃（本地气泡永远停在「已交给 AI」）。
 func TestUserMessageEventMatchesDSH(t *testing.T) {
-	ev := userMessageEvent("user-7", "你好", 3, "mobile-1798731585479-2apt9tsd")
+	ev := userMessageEvent("user-7", "你好", 3, "mobile-1798731585479-2apt9tsd", nil)
 	if ev["role"] != "user" {
 		t.Fatalf("role = %v, want user", ev["role"])
 	}
@@ -239,13 +239,13 @@ func TestUserMessageEventMatchesDSH(t *testing.T) {
 // 多个模型步的 id 全是 "undefined"，后面的步骤会把前面的覆盖掉（工具后过程不刷新）。
 func TestAssistantMessageEventHasID(t *testing.T) {
 	content := []any{map[string]any{"type": "text", "text": "答案"}}
-	ev := assistantMessageEvent("assistant-21", 1, 2, content, "longcat", "LongCat-2.6-Flash-Preview")
+	ev := assistantMessageEvent("assistant-21", 1, 2, content, "openai", "gpt-4o-mini")
 	msg, _ := ev["message"].(map[string]any)
 	if msg["id"] != "assistant-21" {
 		t.Fatalf("message.id = %v", msg["id"])
 	}
 	src, _ := msg["source"].(map[string]any)
-	if src["kind"] != "model" || src["provider"] != "longcat" {
+	if src["kind"] != "model" || src["provider"] != "openai" {
 		t.Fatalf("message.source = %v", msg["source"])
 	}
 	if ev["turn"] != 1 || ev["step"] != 2 {

@@ -240,7 +240,7 @@ func (t *GlobTool) Parameters() json.RawMessage {
 	}`)
 }
 
-func (t *GlobTool) Run(_ context.Context, args json.RawMessage, env *Env) (string, error) {
+func (t *GlobTool) Run(ctx context.Context, args json.RawMessage, env *Env) (string, error) {
 	var a struct {
 		Pattern string `json:"pattern"`
 	}
@@ -250,12 +250,18 @@ func (t *GlobTool) Run(_ context.Context, args json.RawMessage, env *Env) (strin
 	if a.Pattern == "" {
 		return "", fmt.Errorf("pattern 不能为空")
 	}
-	matches, err := Glob(env.WorkDir, a.Pattern, 100)
+	matches, note, err := globWalk(ctx, env.WorkDir, a.Pattern, 100)
 	if err != nil {
 		return "", err
 	}
 	if len(matches) == 0 {
+		if note != "" {
+			return "没有匹配的文件（" + note + "）", nil
+		}
 		return "没有匹配的文件", nil
+	}
+	if note != "" {
+		return strings.Join(matches, "\n") + "\n\n" + note, nil
 	}
 	return strings.Join(matches, "\n"), nil
 }
@@ -263,25 +269,47 @@ func (t *GlobTool) Run(_ context.Context, args json.RawMessage, env *Env) (strin
 // Glob 在 root 下按 pattern 找文件，返回相对路径。
 // pattern 支持 ** 展开为任意层级。
 func Glob(root, pattern string, limit int) ([]string, error) {
+	matches, _, err := globWalk(context.Background(), root, pattern, limit)
+	return matches, err
+}
+
+// globWalk 是 Glob 的可取消版本，并返回预算/错误说明（note）。
+//
+// 与 grep 共用 walk.go 的跳过规则与预算：glob 同样会递归整个工作区，
+// 不跳 tmp/ 的话一次 `**/*` 就要扫两万个构建缓存文件。
+func globWalk(ctx context.Context, root, pattern string, limit int) ([]string, string, error) {
 	// 把 ** 换成占位符再交给 filepath.Match 逐段处理
 	re, err := globToRegexp(pattern)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
+	st := newWalkState(defaultWalkLimits)
 	var out []string
 	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if cerr := st.ctxErr(ctx, "glob"); cerr != nil {
+			return cerr
+		}
+		if st.expired() {
+			return filepath.SkipAll
+		}
 		if err != nil {
-			return nil // 权限等错误跳过
+			st.rememberErr(p, err)
+			if d != nil && d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
 		}
 		if limit > 0 && len(out) >= limit {
 			return filepath.SkipAll
 		}
 		if d.IsDir() {
-			name := d.Name()
-			if name == ".git" || name == "node_modules" || name == ".venv" || name == "__pycache__" {
+			if skipDir(root, p, d.Name()) {
 				return filepath.SkipDir
 			}
 			return nil
+		}
+		if !st.take(0) {
+			return filepath.SkipAll
 		}
 		rel, err := filepath.Rel(root, p)
 		if err != nil {
@@ -294,10 +322,10 @@ func Glob(root, pattern string, limit int) ([]string, error) {
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	sort.Strings(out)
-	return out, nil
+	return out, st.note(), nil
 }
 
 // globToRegexp 把 glob 模式转成正则。
@@ -355,7 +383,7 @@ func (t *GrepTool) Parameters() json.RawMessage {
 	}`)
 }
 
-func (t *GrepTool) Run(_ context.Context, args json.RawMessage, env *Env) (string, error) {
+func (t *GrepTool) Run(ctx context.Context, args json.RawMessage, env *Env) (string, error) {
 	var a struct {
 		Pattern string `json:"pattern"`
 		Path    string `json:"path"`
@@ -381,18 +409,31 @@ func (t *GrepTool) Run(_ context.Context, args json.RawMessage, env *Env) (strin
 		filter = func(p string) bool { return gre.MatchString(filepath.Base(p)) }
 	}
 
+	// 预算与跳过规则见 walk.go：跳过 tmp/ 这类生成物目录（显式指定照常搜），
+	// 按文件数/字节/耗时封顶，并且每步检查 ctx —— 取消或超时立刻返回明确错误。
+	st := newWalkState(defaultWalkLimits)
 	var out []string
 	const maxMatches = 50
 	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if cerr := st.ctxErr(ctx, "grep"); cerr != nil {
+			return cerr
+		}
+		if st.expired() {
+			return filepath.SkipAll
+		}
 		if err != nil {
+			// 真实错误（权限、IO）不能静默吞掉：记下第一条，跳过这一项继续搜。
+			st.rememberErr(p, err)
+			if d != nil && d.IsDir() {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		if len(out) >= maxMatches {
 			return filepath.SkipAll
 		}
 		if d.IsDir() {
-			switch d.Name() {
-			case ".git", "node_modules", ".venv", "__pycache__", ".pnpm":
+			if skipDir(root, p, d.Name()) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -405,8 +446,12 @@ func (t *GrepTool) Run(_ context.Context, args json.RawMessage, env *Env) (strin
 		if !filter(p) {
 			return nil
 		}
+		if !st.take(info.Size()) {
+			return filepath.SkipAll
+		}
 		data, err := os.ReadFile(p)
 		if err != nil {
+			st.rememberErr(p, err)
 			return nil
 		}
 		if isBinary(data) {
@@ -426,8 +471,19 @@ func (t *GrepTool) Run(_ context.Context, args json.RawMessage, env *Env) (strin
 	if err != nil {
 		return "", err
 	}
+	note := st.note()
 	if len(out) == 0 {
+		switch {
+		case st.stopReason != "":
+			// 预算触顶时绝不能只说「没有匹配」——那是静默截断。
+			return "没有匹配（" + note + "）", nil
+		case st.walkErr != nil:
+			return "", fmt.Errorf("搜索未能完成: %w", st.walkErr)
+		}
 		return "没有匹配", nil
+	}
+	if note != "" {
+		return strings.Join(out, "\n") + "\n\n" + note, nil
 	}
 	return strings.Join(out, "\n"), nil
 }
@@ -471,11 +527,15 @@ func (t *ListTool) Parameters() json.RawMessage {
 	}`)
 }
 
-func (t *ListTool) Run(_ context.Context, args json.RawMessage, env *Env) (string, error) {
+func (t *ListTool) Run(ctx context.Context, args json.RawMessage, env *Env) (string, error) {
 	var a struct {
 		Path string `json:"path"`
 	}
 	_ = json.Unmarshal(args, &a)
+	// list 只读一层目录（不递归），没有遍历预算问题；但取消要立刻响应。
+	if err := newWalkState(defaultWalkLimits).ctxErr(ctx, "list"); err != nil {
+		return "", err
+	}
 	abs, err := resolve(env.WorkDir, a.Path)
 	if err != nil {
 		return "", err

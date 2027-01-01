@@ -45,6 +45,7 @@
 | `mobile-parity-gap.md` | **移动端对齐缺口（第 2 轮）**：status 投影、权限、多 provider、实时流 reasoning |
 | `protocol-baseline-diff.md` | **用 DSH 当基准做字段 diff**：排查「全 200 但不渲染」的唯一有效方法 |
 | `security-alignment.md` | 安全对齐说明：三档与 DSH 的逐项对照、沙箱为何不做、残余风险 |
+| `workspace-revision.md` | 工作区列表内容版本、条件刷新与空态修复；既有回归验证及结论边界 |
 | `internal-status.md` | **早期内部工作记录**：立项背景、与同类方案的内存对比实测、目标环境硬约束、逐项状态（早于当前 README 的状态） |
 | `open-source-checklist.md` | **开源推送前人工确认清单**：凭据、真实数据、反编译产物、第三方许可、README 一致性、推送步骤 |
 

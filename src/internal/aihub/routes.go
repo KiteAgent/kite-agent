@@ -16,6 +16,7 @@ import (
 
 	"kite-agent/internal/backup"
 	"kite-agent/internal/command"
+	"kite-agent/internal/llm"
 	"kite-agent/internal/prompt"
 	"kite-agent/internal/stats"
 )
@@ -294,12 +295,21 @@ func (s *Server) handleSessionSend(ctx *Ctx) (int, any) {
 	if mode == "" {
 		mode = "queue"
 	}
+	// ★ 有正在跑的回合时，插话/排队进 **inbox**（next-step / next-turn），
+	//   不当普通 user 消息落盘 —— App 靠 `session/queue` 快照把它画成排队条或引导回执。
+	//
+	// 实测踩过（Boss 反馈「插话位置不对」）：以前 steer 直接写进 Control.steer，
+	// 服务端没有 inbox 概念，于是这条消息被 `persist` 当成本轮开头的普通 user 气泡
+	// 落盘，即使消息的 turn 与当前轮相同，也会错误投影为普通气泡。
+	if s.Agent != nil && s.Agent.IsRunning(sessionID) && (mode == "steer" || mode == "queue") {
+		return s.enqueueInbox(sessionID, mode, expanded, clientMessageID)
+	}
 	switch mode {
 	case "steer":
 		// steer 的 user 消息留在当前轮里（agent.go TakeSteer），不走「新一轮 user/message」，
 		// 因此不占用下一轮的 clientMessageId 槽位。
+		// 没在跑 → 没有「当前回合」可插，退回普通发送，保证不丢消息。
 		if err := s.Agent.SteerPrompt(sessionID, expanded); err != nil {
-			// 没有正在跑的回合：退回普通发送，保证不丢消息
 			if errors.Is(err, ErrNoActiveTurn) {
 				out, serr := s.Agent.SendPrompt(sessionID, expanded)
 				if serr != nil {
@@ -313,17 +323,7 @@ func (s *Server) handleSessionSend(ctx *Ctx) (int, any) {
 		}
 		return 200, map[string]any{"ok": true, "accepted": true}
 	case "queue":
-		if s.Agent.IsRunning(sessionID) {
-			if clientMessageID != "" {
-				if h, ok := s.Agent.(interface{ SetPendingClientMessageID(string, string) }); ok {
-					h.SetPendingClientMessageID(sessionID, clientMessageID)
-				}
-			}
-			if err := s.Agent.QueuePrompt(sessionID, expanded); err != nil {
-				return 200, errPayload("queue-failed", err.Error())
-			}
-			return 200, map[string]any{"ok": true, "accepted": true}
-		}
+		// 没在跑 → 落到下面的普通发送。
 	}
 
 	// 普通发送（当前没有在跑）：clientMessageId 留给 sendTurn 的第一轮取用。
@@ -333,8 +333,8 @@ func (s *Server) handleSessionSend(ctx *Ctx) (int, any) {
 		}
 	}
 
-	// ── 附件：图片作为 data URL 随消息发给模型 ──
-	images := s.parseAttachments(ctx.Body)
+	// ── 附件：data URL 给模型，引用给落盘（会话文件里不存字节）──
+	images, imageRefs := s.parseImageParts(ctx.Body)
 
 	// ★ 发送改为**异步**：立即返回 accepted，回合在后台跑，过程通过 /session/stream 推。
 	//
@@ -351,17 +351,29 @@ func (s *Server) handleSessionSend(ctx *Ctx) (int, any) {
 		m.MarkRunning(sessionID)
 	}
 
-	go func(sid, body string, imgs []string) {
+	// 带引用发送的可选扩展：宿主（main 包）实现它，就能把引用持久化进会话文件。
+	// 没实现时退回只传 data URL —— 行为与以前一致，不会丢图。
+	type imageRefSender interface {
+		SendPromptWithImagesAndRefs(string, string, []string, []llm.AttachmentRef) (string, error)
+	}
+	go func(sid, body string, imgs []string, refs []llm.AttachmentRef) {
 		var serr error
-		if len(imgs) > 0 {
+		switch {
+		case len(imgs) > 0 && len(refs) > 0 && s.Agent != nil:
+			if h, ok := s.Agent.(imageRefSender); ok {
+				_, serr = h.SendPromptWithImagesAndRefs(sid, body, imgs, refs)
+				break
+			}
 			_, serr = s.Agent.SendPromptWithImages(sid, body, imgs)
-		} else {
+		case len(imgs) > 0 && s.Agent != nil:
+			_, serr = s.Agent.SendPromptWithImages(sid, body, imgs)
+		case s.Agent != nil:
 			_, serr = s.Agent.SendPrompt(sid, body)
 		}
 		if serr != nil {
 			s.log("prompt %s: %v", sid, serr)
 		}
-	}(sessionID, expanded, images)
+	}(sessionID, expanded, images, imageRefs)
 
 	_ = referenced
 	// ★ 响应形状与 DSH 一致：只有 `{ok:true, accepted:true}` 两格。
@@ -737,8 +749,21 @@ func (s *Server) handleWorkspaces(ctx *Ctx) (int, any) {
 	if err != nil {
 		return 500, errPayload("host-workspace-list-degraded", err.Error())
 	}
+	// 保留实际条目的全部 JSON 字段及数组顺序；不能断言成本包的镜像类型，
+	// WorkspaceItems 实际返回的是 []workspace.Item。
+	raw, err := json.Marshal(items)
+	if err != nil {
+		return 500, errPayload("host-workspace-list-degraded", err.Error())
+	}
+	list := []json.RawMessage{}
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return 500, errPayload("host-workspace-list-degraded", err.Error())
+	}
+	if list == nil {
+		list = []json.RawMessage{}
+	}
 	gen := timeNowMs()
-	rev := s.revision()
+	rev := s.contentRevision(list)
 
 	// 条件刷新：rev 命中且不是 fresh → 只回一句
 	fresh := ctx.Params.Get("fresh") == "1"
@@ -750,25 +775,13 @@ func (s *Server) handleWorkspaces(ctx *Ctx) (int, any) {
 		}
 	}
 
-	emptyConfirmed := false
-	if list, ok := items.([]workspaceItem); ok {
-		emptyConfirmed = len(list) == 0
-	}
 	return 200, map[string]any{
 		"ok":             true,
-		"items":          items,
+		"items":          list,
 		"generatedAt":    gen,
 		"revision":       rev,
-		"emptyConfirmed": emptyConfirmed,
+		"emptyConfirmed": len(list) == 0,
 	}
-}
-
-// workspaceItem 是工作区条目的本地镜像，仅用于判断空态。
-type workspaceItem struct {
-	ID    string   `json:"id"`
-	Title string   `json:"title"`
-	Path  string   `json:"path"`
-	Paths []string `json:"paths"`
 }
 
 // handleWorkspaceCreate 是 POST /api/mobile/v1/workspace/create {name?, cwd?}。
@@ -932,7 +945,7 @@ type archivedClearer interface {
 
 // handleClearArchived 是 POST /api/mobile/v1/workspace/clear-archived。
 //
-// 契约对齐 App（`app.js:943480 clearArchivedSessions`，发 `{confirm:true}`）与 DSH
+// 契约对齐客户端的归档清理请求（发 `{confirm:true}`）与 DSH
 // `lib/mobile/archive-clean.js`：`{confirm:true}` → `{ok:true, deleted:N}`。
 //
 // 安全模型（2026-12-31 事故后改为「自动备份兜底」，不拒绝 App 的正常路径）：
@@ -1051,28 +1064,38 @@ var tunnelKeyRe = regexp.MustCompile(`^nodekey:[0-9a-f]{64}$`)
 // timeNowMs 是 time.Now().UnixMilli() 的薄封装，便于测试替换。
 func timeNowMs() int64 { return nowMs() }
 
-// parseAttachments 从请求体里取图片附件，统一转成 data URL。
+// parseAttachments 从请求体里取图片附件，统一转成 data URL（**只给模型用**）。
 //
-// 接受三种形状（App 与第三方客户端都可能用）：
-//
-//	[{type:"image", data:"<base64>", mimeType:"image/png"}]
-//	[{type:"image", url:"data:image/png;base64,…"}]
-//	["data:image/png;base64,…"]
-//
-// uploadId 会解析成已完成上传的字节（data URL）；非图片类型（文件、音频）目前忽略。
+// 落盘走 parseImageParts：它同时产出可持久化的引用，会话文件里不存字节。
 func (s *Server) parseAttachments(body map[string]any) []string {
-	addBlock := func(out *[]string, v map[string]any) {
+	urls, _ := s.parseImageParts(body)
+	return urls
+}
+
+// parseImageParts 从请求体里取图片，同时产出两份结果：
+//
+//	urls —— 给模型看的 data URL（进 wire 请求）；
+//	refs —— 可持久化的引用（只有带 uploadId 的块给得出来，落进会话文件）。
+//
+// 两份**顺序一致**，缺哪边就只留哪边（客户端直接塞 base64/data URL 的块没有引用，
+// 那种字节不在我们手上，只能内联；历史上这类消息就是没有 ImageRefs）。
+func (s *Server) parseImageParts(body map[string]any) (urls []string, refs []llm.AttachmentRef) {
+	addBlock := func(v map[string]any) {
 		kind, _ := v["type"].(string)
 		if kind != "" && kind != "image" {
 			return
 		}
 		if u, ok := v["url"].(string); ok && strings.HasPrefix(u, "data:image/") {
-			*out = append(*out, u)
+			urls = append(urls, u)
 			return
 		}
 		if uid, ok := v["uploadId"].(string); ok && uid != "" {
-			if dataURL := s.uploadDataURL(uid, strField(v, "mediaType")); dataURL != "" {
-				*out = append(*out, dataURL)
+			mediaType := strField(v, "mediaType")
+			if dataURL := s.uploadDataURL(uid, mediaType); dataURL != "" {
+				urls = append(urls, dataURL)
+				if ref, ok := s.imageRefOf(uid, mediaType); ok {
+					refs = append(refs, ref)
+				}
 			}
 			return
 		}
@@ -1086,36 +1109,63 @@ func (s *Server) parseAttachments(body map[string]any) []string {
 		}
 		if data != "" {
 			if strings.HasPrefix(data, "data:") {
-				*out = append(*out, data)
+				urls = append(urls, data)
 			} else {
-				*out = append(*out, "data:"+mime+";base64,"+data)
+				urls = append(urls, "data:"+mime+";base64,"+data)
 			}
 		}
 	}
-	scan := func(raw []any) []string {
-		var out []string
+	scan := func(raw []any) {
 		for _, item := range raw {
 			switch v := item.(type) {
 			case string:
 				if strings.HasPrefix(v, "data:image/") {
-					out = append(out, v)
+					urls = append(urls, v)
 				}
 			case map[string]any:
-				addBlock(&out, v)
+				addBlock(v)
 			}
 		}
-		return out
 	}
-	var out []string
 	if content, ok := body["content"].([]any); ok {
-		out = append(out, scan(content)...)
+		scan(content)
 	}
 	if raw, ok := body["attachments"].([]any); ok {
-		out = append(out, scan(raw)...)
+		scan(raw)
 	} else if one, ok := body["attachment"].(map[string]any); ok {
-		out = append(out, scan([]any{one})...)
+		scan([]any{one})
 	}
-	return out
+	return urls, refs
+}
+
+// imageRefOf 把 uploadId 折成可持久化的引用（落盘用，**不含字节**）。
+//
+// ★ 主键用 **attachmentId**（`sha256:<64hex>`），与 DSH 逐字段一致：手机拿它去
+//
+//	`POST /session/attachment {sessionId, attachmentId}` 现取字节。
+//	uploadId 只在我们的兼容解析里当别名，**不写进投影**（多一个字段只会增加歧义）。
+//
+// 没有 attachmentId（比如老回执，或在算 sha 之前落盘的）就返回 false：那种上传
+// 只能内联 data URL 兜底，投影层会按 DSH 的 `data` 出口处理。
+func (s *Server) imageRefOf(uploadID, mediaType string) (llm.AttachmentRef, bool) {
+	if s.Uploads == nil || uploadID == "" {
+		return llm.AttachmentRef{}, false
+	}
+	d, ok := s.Uploads.Resolve(uploadID)
+	if !ok || d.AttachmentID == "" {
+		return llm.AttachmentRef{}, false
+	}
+	if mediaType == "" {
+		mediaType = d.MediaType
+	}
+	return llm.AttachmentRef{
+		AttachmentID: d.AttachmentID,
+		MediaType:    mediaType,
+		Name:         d.Name,
+		Width:        d.Width,
+		Height:       d.Height,
+		Bytes:        d.Bytes,
+	}, true
 }
 
 // uploadDataURL 把 uploadId 解析成 data URL（已完成的会话上传）。
@@ -1365,7 +1415,7 @@ func (s *Server) handleSessionModels(ctx *Ctx) (int, any) {
 			if cur := s.SessionModel(sid); cur != "" {
 				provider := s.ModelProvider
 				// 会话自己记了 provider 就用它的（全局值是错的：切到 csdn 的模型后
-				// 仍会显示 longcat）。
+				// 仍会显示默认 provider）。
 				if s.SessionProvider != nil {
 					if sp := s.SessionProvider(sid); sp != "" {
 						provider = sp
@@ -2340,20 +2390,120 @@ func (s *Server) handleSessionFork(ctx *Ctx) (int, any) {
 
 // handleSessionQueueUpdate 是 POST /api/mobile/v1/session/queue/update。
 //
-// 形状对齐 DSH：
+// 形状对齐 DSH sessions.js handleQueueUpdate：
 //
 //	请求 {"sessionId":"…","itemId":"…","action":{"kind":"…"}}
 //	响应 {"ok":true, …}
 //
-// 我们不做待发队列（send 要么立刻跑、要么排队执行），所以回 ok:true 表示「已接受」，
-// App 不会因为 404 把队列面板判成不可用。
+//	action.kind: edit（带 content）/ remove / steer（仅运行中可插话）
+//
+// 错误码对齐 DSH：缺参 `bad-request`，按 id 找不到 `not-found`。
 func (s *Server) handleSessionQueueUpdate(ctx *Ctx) (int, any) {
 	sessionID := strField(ctx.Body, "sessionId")
 	itemID := strField(ctx.Body, "itemId")
-	if sessionID == "" || itemID == "" {
+	action, _ := ctx.Body["action"].(map[string]any)
+	kind := ""
+	if action != nil {
+		kind, _ = action["kind"].(string)
+	}
+	if sessionID == "" || itemID == "" || kind == "" {
 		return 400, errPayload("bad-request", "需要 { sessionId, itemId, action }")
 	}
-	return 200, map[string]any{"ok": true, "items": []any{}}
+	if s.Inbox == nil {
+		return 200, errPayload("queue-unavailable", "宿主未启用待发队列")
+	}
+	switch kind {
+	case "edit":
+		content, _ := action["content"].([]any)
+		if len(content) == 0 {
+			return 400, errPayload("bad-request", "edit 需要 action.content")
+		}
+		if _, err := s.Inbox.Edit(sessionID, itemID, content); err != nil {
+			return 400, errPayload("not-found", err.Error())
+		}
+	case "remove":
+		if _, ok := s.Inbox.Remove(sessionID, itemID); !ok {
+			return 400, errPayload("not-found", ErrInboxItemNotFound.Error())
+		}
+	case "steer":
+		// 只有**排队中**（next-turn）的行可以改成插话；已经在当前轮里的没有意义。
+		it, ok := s.Inbox.Get(sessionID, itemID)
+		if !ok || it.Kind != inboxKindQueue {
+			return 400, errPayload("not-found", ErrInboxItemNotFound.Error())
+		}
+		// 插话必须有正在跑的回合，否则无处可插（DSH 同口径）。
+		if s.Agent == nil || !s.Agent.IsRunning(sessionID) {
+			return 400, errPayload("not-running", "当前没有正在跑的回合，无法插话；请直接发送")
+		}
+		// ★ 行**保留**在队列里，只把位置改成 steering（DSH 的 App 侧
+		//   applyQueuePatch 对 steer 就是 `placement = 'steering'`）；真正出队发生在
+		//   这一轮把插话取走、`steered` 事件回来之后。
+		if _, err := s.Inbox.SetKind(sessionID, itemID, inboxKindSteer); err != nil {
+			return 400, errPayload("not-found", err.Error())
+		}
+		if err := s.steerToAgent(sessionID, it.ID, it.ClientMessageID, it.Text); err != nil {
+			return 400, errPayload("steer-failed", err.Error())
+		}
+	default:
+		return 400, errPayload("bad-request", "action.kind 只支持 edit / remove / steer")
+	}
+	s.PublishQueue(sessionID)
+	return 200, map[string]any{"ok": true, "items": s.QueueItems(sessionID)}
+}
+
+// enqueueInbox 把一条消息放进待发队列，并把同一份交给 agent 去消费。
+//
+// 两边都必须有：inbox 是 App 看到的快照，Control 是模型真正取走的那份。
+// 少任何一边都会出现「队列条显示着但模型没看到」或「模型跑了但队列条不消失」。
+func (s *Server) enqueueInbox(sessionID, mode, text, clientMessageID string) (int, any) {
+	if s.Inbox == nil {
+		return 200, errPayload("queue-unavailable", "宿主未启用待发队列")
+	}
+	kind := inboxKindQueue
+	if mode == "steer" {
+		kind = inboxKindSteer
+	}
+	it := inboxItemFrom(kind, "inbox-"+randomID(10), text, clientMessageID)
+	if err := s.Inbox.Add(sessionID, it); err != nil {
+		return 400, errPayload("queue-full", err.Error())
+	}
+	if kind == inboxKindSteer {
+		if err := s.steerToAgent(sessionID, it.ID, it.ClientMessageID, it.Text); err != nil {
+			// 交付失败就把行摘掉：留着只会让队列条指向一条永远不消费的消息。
+			_, _ = s.Inbox.Remove(sessionID, it.ID)
+			s.PublishQueue(sessionID)
+			return 200, errPayload("steer-failed", err.Error())
+		}
+	} else {
+		s.queueToAgent(sessionID, it.ID, it.ClientMessageID, it.Text)
+	}
+	s.PublishQueue(sessionID)
+	return 200, map[string]any{
+		"ok": true, "accepted": true, "queued": true,
+		"itemId": it.ID, "placement": it.Placement(),
+		"items": s.QueueItems(sessionID),
+	}
+}
+
+// steerToAgent 把插话交给正在跑的回合（带 id，供消费后出队）。
+func (s *Server) steerToAgent(sessionID, id, clientMessageID, text string) error {
+	if h, ok := s.Agent.(interface {
+		SteerPromptWithID(string, string, string, string) error
+	}); ok {
+		return h.SteerPromptWithID(sessionID, id, clientMessageID, text)
+	}
+	return s.Agent.SteerPrompt(sessionID, text)
+}
+
+// queueToAgent 把排队消息交给回合循环（带 id，供转正时出队）。
+func (s *Server) queueToAgent(sessionID, id, clientMessageID, text string) {
+	if h, ok := s.Agent.(interface {
+		QueuePromptWithID(string, string, string, string) error
+	}); ok {
+		_ = h.QueuePromptWithID(sessionID, id, clientMessageID, text)
+		return
+	}
+	_ = s.Agent.QueuePrompt(sessionID, text)
 }
 
 // handleSessionArtifacts 是 GET /api/mobile/v1/session/artifacts?sessionId=…。
@@ -2366,7 +2516,7 @@ func (s *Server) handleSessionArtifacts(_ *Ctx) (int, any) {
 
 // handleApprovalRespond 是 POST /api/mobile/v1/approval/respond。
 //
-// 对齐 App（app.js:978468 附近：发 `{sessionId, rpcId, approvalId, outcome, reason?}`）与
+// 对齐客户端请求 `{sessionId, rpcId, approvalId, outcome, reason?}` 与
 // DSH approvals.js:737-780：
 //
 //	请求：{sessionId, rpcId, approvalId, outcome:"allowed-once"|"rejected", reason?}

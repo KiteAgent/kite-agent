@@ -142,7 +142,7 @@ func TestSessionHeadEmptySessionKnown(t *testing.T) {
 func TestMobileStatusSession(t *testing.T) {
 	store, s := newTestStore(t)
 	defer s.Close()
-	s.Meta.Provider = "longcat2"
+	s.Meta.Provider = "mockb"
 	s.Meta.Model = "chosen"
 	s.Meta.Turns = 3
 	s.Meta.Title = "fixture"
@@ -152,7 +152,7 @@ func TestMobileStatusSession(t *testing.T) {
 	if err := s.Append(llm.Message{Role: llm.RoleAssistant, Content: "a", Usage: llm.Usage{PromptTokens: 123456, CompletionTokens: 999}}); err != nil {
 		t.Fatal(err)
 	}
-	cfg := &config.Config{Active: "mockA", Model: "default", Providers: map[string]config.Provider{"longcat2": {ContextWindow: 98765}}}
+	cfg := &config.Config{Active: "mockA", Model: "default", Providers: map[string]config.Provider{"mockb": {ContextWindow: 98765}}}
 	a := &agentAPI{store: store, cfg: cfg, reg: tool.NewRegistry(), gate: perm.New(perm.Full), sessionPerm: map[string]perm.Level{"s1": perm.View}}
 	a.reg.Register(&mockLogTool{})
 	srv := commandFixture(t, a)
@@ -162,7 +162,7 @@ func TestMobileStatusSession(t *testing.T) {
 	}
 	pressure := st["projections"].(map[string]any)["contextPressure"].(map[string]any)["pressureTokens"]
 	text := slash(t, srv, "/status")["text"].(string)
-	for _, want := range []string{"chosen", "longcat2", "仅可查看", "1 个：mock_log", "98765", "轮数      3", "fixture", fmt.Sprint(pressure), "估算"} {
+	for _, want := range []string{"chosen", "mockb", "仅可查看", "1 个：mock_log", "98765", "轮数      3", "fixture", fmt.Sprint(pressure), "估算"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("missing expected status field %s", want)
 		}
@@ -170,7 +170,7 @@ func TestMobileStatusSession(t *testing.T) {
 	if strings.Contains(text, "123456") || strings.Contains(text, "124455") {
 		t.Fatal("cumulative usage presented as context")
 	}
-	delete(cfg.Providers, "longcat2")
+	delete(cfg.Providers, "mockb")
 	if unknown := slash(t, srv, "/status")["text"].(string); !strings.Contains(unknown, "窗口未知") {
 		t.Fatal("unconfigured window reported as known")
 	}

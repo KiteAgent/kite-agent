@@ -127,7 +127,7 @@ Rust 在判据 1、2、5 上都更优，输在**判据 4（扩展点）和 3（�
 1. **手机入口要不要保留？** 这是本项目最大的分叉。要 → 必须通读 `dsh-mobile-plugin`（7.9 万行，
    自带 p2p/quic/relay）并写适配层；不要 → 砍掉约 80K 行的活。
 2. **Web UI 到什么程度？** 纯 CLI 最省；浏览器界面要另加网关（DSH 的 `api-gateway` 就有 8,273 行，膨胀源）。
-3. **模型接入范围**：先只做 OpenAI 兼容（LongCat 就是），还是同时支持 Anthropic / Google？
+3. **模型接入范围**：先只做 OpenAI 兼容，还是同时支持 Anthropic / Google？
 
 ## 8. 关联
 

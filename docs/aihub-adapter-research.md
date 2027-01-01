@@ -21,7 +21,7 @@
 
 | valen 的设计 | kite-agent 能不能用 |
 | --- | --- |
-| 只依赖 4 个库，`go-openai` 走任意 OpenAI 兼容端点 | ✅ 直接沿用，LongCat 就是 OpenAI 兼容 |
+| 只依赖 4 个库，`go-openai` 走任意 OpenAI 兼容端点 | ✅ 直接沿用，本项目就是 OpenAI 兼容 |
 | **fail soft**：坏掉的 MCP server 不中止整轮 | ✅ 必须照抄，这是稳定性的关键 |
 | 工具循环 + stdio MCP server | ✅ 就是我们的插件协议 |
 | JSONL 会话日志，**每个 workdir 一个目录**，可 resume | ✅ 直接沿用格式 |

@@ -65,7 +65,7 @@ git ls-files | grep -E '(^|/)(\.env|\.env\..*|.*\.(pem|key)|id_rsa|id_ed25519)$'
 ### 1.3 真实配置未入库
 
 - [ ] `config/config.json`（含真实 provider 端点与本地绝对路径）**未被跟踪**。
-- [ ] 入库的配置模板里，密钥一律是**环境变量名**（如 `LONGCAT_API_KEY`），无明文密钥。
+- [ ] 入库的配置模板里，密钥一律是**环境变量名**（如 `OPENAI_API_KEY`），无明文密钥。
 
 ```bash
 # 预期：两行都被忽略，且给出命中的规则行号

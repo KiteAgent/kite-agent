@@ -35,6 +35,13 @@ type Event struct {
 	Note string
 	// Steps 是已执行的模型回合数
 	Steps int
+	// SteerID 是这条插话在 inbox 里的行 id（Type=="steered"）。
+	//
+	// 消费方（服务端）靠它把对应行从 `next-step` 移除并广播最新快照；
+	// 少了它，队列条会一直显示「已交给 AI」的那条消息。
+	SteerID string
+	// SteerClientMessageID 是插话行的客户端关联键（Type=="steered"）。
+	SteerClientMessageID string
 }
 
 // Runner 跑 agent 循环。
@@ -149,9 +156,18 @@ func (r *Runner) Run(ctx context.Context, history []llm.Message, userText string
 
 		// 插话：本轮每个模型回合开始前取一次，让模型立刻看到
 		if r.Control != nil {
-			for _, t := range r.Control.TakeSteer() {
-				msgs = append(msgs, llm.Message{Role: llm.RoleUser, Content: t})
-				emit(Event{Type: "steered", Text: t, Steps: step})
+			for _, it := range r.Control.TakeSteerItems() {
+				// Placement=steering：落盘后 App 认得这是插话行，不是本轮开头的普通气泡。
+				msgs = append(msgs, llm.Message{
+					Role:            llm.RoleUser,
+					Content:         it.Text,
+					ClientMessageID: it.ClientMessageID,
+					Placement:       "steering",
+				})
+				emit(Event{
+					Type: "steered", Text: it.Text, Steps: step,
+					SteerID: it.ID, SteerClientMessageID: it.ClientMessageID,
+				})
 			}
 		}
 
@@ -199,13 +215,27 @@ func (r *Runner) Run(ctx context.Context, history []llm.Message, userText string
 			}
 		})
 		res.LlmMs += time.Since(llmStart).Milliseconds()
-		res.TtftMs += result.TtftMs
-		res.DecodeMs += result.DecodeMs
-		res.DecodeTokens += int64(result.Usage.CompletionTokens)
+		// ★ 必须先判错再解引用 result。
+		//
+		// 实测踩过（2027-01-01，服务每发一条消息就崩）：原来把
+		// `res.TtftMs += result.TtftMs` 等三行写在 `if err != nil` **之前**，
+		// 而模型调用失败时 Chat 返回的是 `(nil, err)` —— 于是 nil 解引用，
+		// panic 直接把整个进程带死（systemd 5 秒后拉起，用户侧表现为
+		// 「发消息卡住、切走再回来才看到结果」）。
+		// 额度耗尽、端点不可达、401/429 都会走到这条路径，属于高频故障，
+		// 绝不能让它变成进程级崩溃。
 		if err != nil {
 			emit(Event{Type: "error", Err: err, Steps: step})
 			return nil, msgs, err
 		}
+		if result == nil {
+			err = fmt.Errorf("模型返回空结果（没有内容也没有错误）")
+			emit(Event{Type: "error", Err: err, Steps: step})
+			return nil, msgs, err
+		}
+		res.TtftMs += result.TtftMs
+		res.DecodeMs += result.DecodeMs
+		res.DecodeTokens += int64(result.Usage.CompletionTokens)
 		addUsage(&res.Usage, result.Usage)
 
 		// 记录模型的这一轮输出（含工具调用）

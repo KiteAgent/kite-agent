@@ -30,8 +30,7 @@ type Meta struct {
 	Model       string `json:"model"`
 	// Provider 是该会话用的 provider 名。
 	//
-	// 只存 model 不够：不同 provider 可能提供同名模型（longcat / longcat2 都有
-	// LongCat-2.6-Flash-Preview），密钥与端点不同，必须一起记住。
+	// 只存 model 不够：不同 provider 可能提供同名模型，密钥与端点不同，必须一起记住。
 	Provider string `json:"provider,omitempty"`
 	WorkDir  string `json:"workDir"`
 	Turns    int    `json:"turns"`

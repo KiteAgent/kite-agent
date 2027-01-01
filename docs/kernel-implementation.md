@@ -171,7 +171,7 @@ missing field `function` at line 1 column 4831
 | --- | --- |
 | `Used` | `CountMessages(sess.Messages) + EstimateTokens(系统提示)` |
 | `Window` | provider 的 `contextWindow`（未声明时回落 1M） |
-| `TotalCachedTokens` | LongCat 的 `prompt_tokens_details.cached_tokens` |
+| `TotalCachedTokens` | 兼容端点的 `prompt_tokens_details.cached_tokens` |
 
 显示效果：
 
@@ -360,9 +360,9 @@ resolve("../etc/passwd") → 拒绝访问工作目录之外的路径
 
 | 项 | 值 |
 | --- | --- |
-| 模型 | `LongCat-2.6-Flash-Preview` |
-| 端点 | `https://api.longcat.com/openai/v1` |
-| 上下文窗口 | 1,048,576 |
+| 模型 | `gpt-4o-mini` |
+| 端点 | `https://api.openai.com/v1` |
+| 上下文窗口 | 128,000 |
 
 ### 功能验证
 

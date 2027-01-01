@@ -101,7 +101,7 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	cfg, err := config.Load(*cfgPath, projectDir)
+	cfg, err := loadStartupConfig(*cfgPath, projectDir)
 	if err != nil {
 		return err
 	}
@@ -822,7 +822,7 @@ func usage() {
   /delete <id>       删除会话
 
 环境变量：
-  LONGCAT_API_KEY    provider longcat 的密钥
+  OPENAI_API_KEY     provider openai 的密钥
   KITE_PROVIDER      覆盖 provider
   KITE_MODEL         覆盖模型
   KITE_WORKDIR       覆盖工作目录

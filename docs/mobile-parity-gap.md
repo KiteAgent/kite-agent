@@ -41,7 +41,7 @@ DSH 移动端只认三个值：`read-only` / `workspace-write` / `danger-full-ac
 
 ### 4. 切模型只记 model，不记 provider
 
-`longcat` 与 `longcat2` 提供**同名模型** `LongCat-2.6-Flash-Preview`，只有 model
+不同 provider 可提供**同名模型**，只有 model
 无法区分端点与密钥。
 
 - `session.Meta` 加 `Provider`
@@ -75,16 +75,13 @@ DSH 移动端只认三个值：`read-only` / `workspace-write` / `danger-full-ac
 
 ## 多 provider 配置
 
-`config/config.json` 现在有 3 个 provider（密钥全部走环境变量，不落盘）：
+默认配置模板使用 1 个 provider（密钥走环境变量，不落盘）：
 
 | provider | baseUrl | 密钥变量 | 模型数 |
 |---|---|---|---|
-| `longcat` | `https://api.longcat.com/openai/v1` | `LONGCAT_API_KEY` | 1 |
-| `longcat2` | 同上 | `LONGCAT2_API_KEY` | 1 |
-| `csdn` | `https://ai.csdn.net/api/model/v1` | `CSDN_API_KEY` | 19 |
+| `openai` | `https://api.openai.com/v1` | `OPENAI_API_KEY` | 1 |
 
-注意：实测 `csdn` 的 key 当前**额度已用尽**（HTTP 429 `Free quota exceeded`），
-这是账户问题不是实现问题；失败会以可读文案推给手机。
+服务商可能返回 HTTP 429（例如配额耗尽）。这类服务商错误不等同于本地实现错误；失败会以可读文案推给手机。
 
 ## 已知限制
 
