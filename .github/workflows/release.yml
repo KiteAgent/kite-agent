@@ -40,6 +40,12 @@ jobs:
           fi
           echo "tag=$REF" >> "$GITHUB_OUTPUT"
           echo "将发布：$REF"
+          # alpha / beta / rc 一律标为预发布，避免被当成稳定版。
+          if echo "$REF" | grep -qiE '(alpha|beta|rc|preview)'; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: 检出代码
         uses: actions/checkout@v4
@@ -96,7 +102,7 @@ jobs:
           # 首次发布时自动生成 Release 说明；已有 Release 则复用其说明。
           generate_release_notes: true
           draft: false
-          prerelease: false
+          prerelease: ${{ steps.meta.outputs.prerelease }}
           fail_on_unmatched_files: true
           files: |
             src/dist/kite-agent-linux-arm64
